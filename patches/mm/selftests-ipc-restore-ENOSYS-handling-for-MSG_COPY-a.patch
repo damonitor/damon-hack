@@ -1,0 +1,76 @@
+From: Nikolai Dokutovich <ndokutovich@gmail.com>
+Date: Sun, 29 Nov 2026 03:56:56 +0300
+Subject: [PATCH] selftests/ipc: restore ENOSYS handling for MSG_COPY and clean
+ up
+
+msgrcv(MSG_COPY) is rejected with -ENOSYS by do_msgrcv() when the kernel
+is built without CONFIG_CHECKPOINT_RESTORE: prepare_copy() is stubbed to
+return ERR_PTR(-ENOSYS) in ipc/msg.c.  The test used to skip on that
+error, but commit fd3c1fd8baf4 ("selftests: ipc: change operation not
+supported error number") changed the check to EOPNOTSUPP, which is not
+what this kernel path returns, so the suite now reports
+
+    not ok 1 Failed to copy IPC message: Function not implemented (38)
+
+on every kernel without CONFIG_CHECKPOINT_RESTORE.
+
+While here, stop skipping from dump_queue(): ksft_exit_skip() leaves the
+queue allocated, and a rerun in the same IPC namespace then fails at
+msgget(IPC_CREAT | IPC_EXCL) with -EEXIST.  Return the error to main(),
+remove the queue and only then skip.
+
+Reproduced on a kernel without CONFIG_CHECKPOINT_RESTORE: before the fix,
+a run failed with the message above and a second run failed with "Can't
+create queue: -17"; after it, both runs report
+
+    1..0 # SKIP MSG_COPY not supported
+
+Link: https://patch.msgid.link/20261129005656.52865-1-ndokutovich@gmail.com
+Fixes: fd3c1fd8baf4 ("selftests: ipc: change operation not supported error number")
+Signed-off-by: Nikolai Dokutovich <ndokutovich@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Shuah Khan <shuah@kernel.org>
+Cc: Paul White <paul.white.kernel@gmail.com>
+Cc: Manfred Spraul <manfred@colorfullife.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+
+ tools/testing/selftests/ipc/msgque.c |   13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+---
+ tools/testing/selftests/ipc/msgque.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/ipc/msgque.c b/tools/testing/selftests/ipc/msgque.c
+index 4b4c1abfac0f..b6058be9a005 100644
+--- a/tools/testing/selftests/ipc/msgque.c
++++ b/tools/testing/selftests/ipc/msgque.c
+@@ -161,8 +161,8 @@ int dump_queue(struct msgque_data *msgque)
+ 		ret = msgrcv(msgque->msq_id, &msgque->messages[i].mtype,
+ 				MAX_MSG_SIZE, i, IPC_NOWAIT | MSG_COPY);
+ 		if (ret < 0) {
+-			if (errno == EOPNOTSUPP)
+-				ksft_exit_skip("MSG_COPY not supported\n");
++			if (errno == ENOSYS)
++				return -ENOSYS;
+ 
+ 			ksft_test_result_fail("Failed to copy IPC message: %m (%d)\n", errno);
+ 			return -errno;
+@@ -222,6 +222,15 @@ int main(int argc, char **argv)
+ 	}
+ 
+ 	err = dump_queue(&msgque);
++	if (err == -ENOSYS) {
++		/*
++		 * MSG_COPY is not available. Remove the queue before leaving:
++		 * a leftover queue makes a rerun fail at msgget(IPC_EXCL).
++		 */
++		if (msgctl(msgque.msq_id, IPC_RMID, NULL))
++			ksft_exit_fail_msg("Failed to destroy queue: %d\n", -errno);
++		ksft_exit_skip("MSG_COPY not supported\n");
++	}
+ 	if (err) {
+ 		ksft_test_result_fail("Failed to dump queue: %d\n", err);
+ 		goto err_destroy;
+-- 
+2.47.3
+

@@ -1,0 +1,186 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Sat, 28 Nov 2026 23:15:10 +0100
+Subject: [PATCH] uprobes: skip mappings not managed by core mm
+
+Patch series "mm: don't leak PFNs of CoW PFNMAP mappings to user space".
+
+remap_pfn_range() stores the first PFN of CoW mappings in vm_pgoff, which
+is exposed to user space as the file offset, for example through
+/proc/pid/maps. Ever since commit 8be71e1ba093 ("selinux: mark status and
+policy inodes as immutable, drop status mmap write checks"), this exposes
+the PFN of the selinux status page to any process. Let's store it in the
+anon page offset instead.
+
+In patch #1, we teach uprobes to skip any mappings not managed by core
+mm. So far, uprobes only skipped CoW PFNMAP mappings by accident,
+because the lookup by file offset did not find them. This also fixes
+existing issues with VM_MIXEDMAP mappings, such as cramfs XIP files.
+
+In patch #2, we then stop storing the PFN of CoW PFNMAP mappings in
+vm_pgoff and instead store it in the anon page offset that Lorenzo
+introduced recently. In contrast to vm_pgoff, the anon page offset is
+never exposed to user space.
+
+As a side effect, such mappings are now found in the i_mmap tree by
+their file offset, and cramfs direct mappings no longer report the
+physical address in /proc/pid/maps.
+
+In ran targeted tests (PFN leak, CoW behavior, fork, mremap) on x86-64 and
+32bit arm (without LPAE -> no pte_special() support) and selftests on
+x86-64.
+
+
+This patch (of 2):
+
+Uprobe writes breakpoints and updates the reference counters of SDT
+markers through GUP, which refuses VM_IO and VM_PFNMAP mappings, and which
+cannot access the parts of VM_MIXEDMAP mappings that are not backed by
+"struct page".
+
+However, valid_vma() and valid_ref_ctr_vma() never excluded such
+mappings. For example, cramfs XIP file mappings use either
+remap_pfn_range() or VM_MIXEDMAP mappings. For such file mappings,
+enabling a uprobe fails with -EFAULT, and disabling a uprobe that was
+enabled before such a mapping appeared fails with -EFAULT as well,
+leaking the uprobe.
+
+Further, since commit 83e3dc9a5d4d ("uprobes: simplify
+find_active_uprobe_rcu() VMA checks"), the uprobe lookups no longer check
+the VMA flags, assuming that a trap instruction in a VMA implies that we
+installed a breakpoint there. But we never install breakpoints into
+some VMAs, such as MAP_SHARED mappings. If the file itself contains a
+trap instruction at the offset of a uprobe, executing it in such a VMA
+will find the uprobe, and instead of delivering SIGTRAP, we let the task
+loop on that trap instruction forever.
+
+Let's fix it by only considering VMAs managed by core mm, using
+vma_is_mm_managed().
+
+Move the existing VMA flag checks in valid_vma() into a new helper
+valid_vma_flags(), and call vma_is_mm_managed() from there.
+
+Then, check valid_vma() also in find_active_uprobe_rcu(), and
+valid_vma_flags() in find_active_uprobe_speculative(), essentially
+reverting 83e3dc9a5d4d.
+
+In valid_ref_ctr_vma(), only call vma_is_mm_managed(): using
+valid_vma_flags() would be wrong as we don't need exec permissions.
+
+vma_is_mm_managed() refuses VM_PFNMAP and VM_MIXEDMAP mappings, which
+covers VM_IO mappings as well for anything we would probe. For example,
+remap_pfn_range() sets VM_IO together with VM_PFNMAP.
+
+This has low urgency and is likely not stable-worthy.
+
+Link: https://lore.kernel.org/20261128-cow_pfnmap_pgoff-v1-0-ad3733299f24@kernel.org
+Link: https://patch.msgid.link/20261128-cow_pfnmap_pgoff-v1-1-ad3733299f24@kernel.org
+Fixes: 2b1444983508 ("uprobes, mm, x86: Add the ability to install and remove uprobes breakpoints")
+Fixes: 83e3dc9a5d4d ("uprobes: simplify find_active_uprobe_rcu() VMA checks")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Cc: Andrii Nakryiko <andrii@kernel.org>
+Cc: Oleg Nesterov <oleg@redhat.com>
+Cc: Peter Zijlstra <peterz@infradead.org>
+Cc: Ingo Molnar <mingo@redhat.com>
+Cc: Arnaldo Carvalho de Melo <acme@kernel.org>
+Cc: Namhyung Kim <namhyung@kernel.org>
+Cc: Mark Rutland <mark.rutland@arm.com>
+Cc: Alexander Shishkin <alexander.shishkin@linux.intel.com>
+Cc: Jiri Olsa <jolsa@kernel.org>
+Cc: Ian Rogers <irogers@google.com>
+Cc: Adrian Hunter <adrian.hunter@intel.com>
+Cc: James Clark <james.clark@linaro.org>
+Cc: Masami Hiramatsu <mhiramat@kernel.org>
+Cc: Nicolas Pitre <nico@fluxnic.net>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Stephen Smalley <stephen.smalley.work@gmail.com>
+Cc: Paul Moore <paul@paul-moore.com>
+
+ kernel/events/uprobes.c |   30 ++++++++++++++++++++----------
+ 1 file changed, 20 insertions(+), 10 deletions(-)
+---
+ kernel/events/uprobes.c | 30 ++++++++++++++++++++----------
+ 1 file changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/kernel/events/uprobes.c b/kernel/events/uprobes.c
+index 6015289fd92c..a6c178f99ea1 100644
+--- a/kernel/events/uprobes.c
++++ b/kernel/events/uprobes.c
+@@ -124,6 +124,22 @@ static void uprobe_warn(struct task_struct *t, const char *msg)
+ 	pr_warn("uprobe: %s:%d failed to %s\n", t->comm, t->pid, msg);
+ }
+ 
++static bool valid_vma_flags(struct vm_area_struct *vma, bool is_register)
++{
++	vma_flags_t forbidden = mk_vma_flags(VMA_HUGETLB_BIT,
++					     VMA_MAYSHARE_BIT);
++
++	/* We can only write breakpoints to mappings managed by core mm. */
++	if (!vma_is_mm_managed(vma))
++		return false;
++
++	if (is_register)
++		vma_flags_set(&forbidden, VMA_WRITE_BIT);
++
++	return vma_test(vma, VMA_MAYEXEC_BIT) &&
++	       !vma_test_any_mask(vma, forbidden);
++}
++
+ /*
+  * valid_vma: Verify if the specified vma is an executable vma
+  * Relax restrictions while unregistering: vm_flags might have
+@@ -134,14 +150,7 @@ static void uprobe_warn(struct task_struct *t, const char *msg)
+  */
+ static bool valid_vma(struct vm_area_struct *vma, bool is_register)
+ {
+-	vma_flags_t forbidden = mk_vma_flags(VMA_HUGETLB_BIT,
+-					     VMA_MAYSHARE_BIT);
+-
+-	if (is_register)
+-		vma_flags_set(&forbidden, VMA_WRITE_BIT);
+-
+-	return vma->vm_file && vma_test(vma, VMA_MAYEXEC_BIT) &&
+-		!vma_test_any_mask(vma, forbidden);
++	return vma->vm_file && valid_vma_flags(vma, is_register);
+ }
+ 
+ static unsigned long offset_to_vaddr(struct vm_area_struct *vma, loff_t offset)
+@@ -287,6 +296,7 @@ static bool valid_ref_ctr_vma(struct uprobe *uprobe,
+ 
+ 	return uprobe->ref_ctr_offset &&
+ 		vma->vm_file &&
++		vma_is_mm_managed(vma) &&
+ 		file_inode(vma->vm_file) == uprobe->inode &&
+ 		vma_test(vma, VMA_WRITE_BIT) && !vma_test(vma, VMA_SHARED_BIT) &&
+ 		vma->vm_start <= vaddr &&
+@@ -2449,7 +2459,7 @@ static struct uprobe *find_active_uprobe_speculative(unsigned long bp_vaddr)
+ 	 * that whatever we speculatively found is correct
+ 	 */
+ 	vm_file = READ_ONCE(vma->vm_file);
+-	if (!vm_file)
++	if (!vm_file || !valid_vma_flags(vma, false))
+ 		return NULL;
+ 
+ 	offset = (loff_t)(vma_start_pgoff(vma) << PAGE_SHIFT) +
+@@ -2479,7 +2489,7 @@ static struct uprobe *find_active_uprobe_rcu(unsigned long bp_vaddr, int *is_swb
+ 	mmap_read_lock(mm);
+ 	vma = vma_lookup(mm, bp_vaddr);
+ 	if (vma) {
+-		if (vma->vm_file) {
++		if (valid_vma(vma, false)) {
+ 			struct inode *inode = file_inode(vma->vm_file);
+ 			loff_t offset = vaddr_to_offset(vma, bp_vaddr);
+ 
+-- 
+2.47.3
+

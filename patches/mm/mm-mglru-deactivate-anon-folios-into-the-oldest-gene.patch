@@ -1,0 +1,114 @@
+From: Ridong Chen <chenridong@xiaomi.com>
+Date: Fri, 27 Nov 2026 11:11:10 +0800
+Subject: [PATCH] mm/mglru: deactivate anon folios into the oldest generation
+
+folio_deactivate() is used by MADV_COLD and DAMOS_LRU_DEPRIO to move a
+folio towards eviction.  lru_deactivate() does that by deleting the folio
+from its LRU list, clearing PG_active and PG_referenced, and adding it
+back with lruvec_add_folio().
+
+With MGLRU, lru_gen_folio_seq() places a swap-backed folio that is not in
+the swap cache, i.e.  an anon or shmem folio, into max_seq - 1, regardless
+of its refs.  So a folio that has aged into an older generation, e.g.
+min_seq + 1, is moved to a younger generation instead, while PGDEACTIVATE
+is still counted.  Other folios go to an older generation with their refs
+cleared: the oldest one, or the second oldest if PG_workingset is set.
+The ones that have PG_reclaim set and are dirty or under writeback also go
+to max_seq - 1.
+
+As a result, MADV_COLD can make anon memory less likely to be reclaimed.
+It can be reproduced with a single process in a memcg with swap enabled:
+
+  1) map two 64MB anon regions A and B, and fault in A;
+  2) age the memcg once through /sys/kernel/debug/lru_gen, then fault
+     in B, so that B is one generation younger than A;
+  3) apply MADV_COLD to B only, A is the control;
+  4) reclaim the size of one region from anon only:
+     echo "64M swappiness=max" > memory.reclaim;
+  5) count the swapped out pages of A and B from /proc/self/pagemap.
+
+B is expected to be swapped out instead of A.  Before this patch, B stays
+in its generation after MADV_COLD, so A is swapped out instead.  After it,
+B is moved to min_seq.  Three runs on mm-new with this patch:
+
+  A swapped out        B (MADV_COLD) swapped out
+  0 ~ 190 pages        16384 pages
+
+Cap the generation to min_seq[type] for MGLRU, so that the folio is added
+to the head of the oldest generation.  This matches the classic LRU, which
+adds a deactivated folio to the head of the inactive list, and is where
+most file folios already go.  Folios that have PG_reclaim set and are
+dirty or under writeback are now placed there too, as the classic LRU puts
+them on the inactive list.  min_seq only advances under the LRU lock,
+which is held here.
+
+Link: https://patch.msgid.link/20261127031110.1034854-3-ridong.chen@linux.dev
+Fixes: 081488051d28 ("mm/mglru: fix underprotected page cache")
+Signed-off-by: Ridong Chen <chenridong@xiaomi.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: Barry Song <baohua@kernel.org>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Yu Zhao <yuzhao@google.com>
+
+ mm/folio.c |   21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+---
+ mm/folio.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/mm/folio.c b/mm/folio.c
+index 7a3394e7c5dc..789875095f13 100644
+--- a/mm/folio.c
++++ b/mm/folio.c
+@@ -599,6 +599,25 @@ static void lru_deactivate_file(struct lruvec *lruvec, struct folio *folio)
+ 	}
+ }
+ 
++#ifdef CONFIG_LRU_GEN
++/* with MGLRU, add the folio to the head of the oldest generation */
++static inline void lruvec_add_deactivated_folio(struct lruvec *lruvec,
++						struct folio *folio)
++{
++	int type = folio_is_file_lru(folio);
++	unsigned long seq = lruvec->lrugen.min_seq[type];
++
++	if (!lru_gen_add_folio(lruvec, folio, MIN_SEQ_UNBOUNDED, seq, false))
++		lruvec_add_folio(lruvec, folio);
++}
++#else
++static inline void lruvec_add_deactivated_folio(struct lruvec *lruvec,
++						struct folio *folio)
++{
++	lruvec_add_folio(lruvec, folio);
++}
++#endif
++
+ static void lru_deactivate(struct lruvec *lruvec, struct folio *folio)
+ {
+ 	long nr_pages = folio_nr_pages(folio);
+@@ -609,7 +628,7 @@ static void lru_deactivate(struct lruvec *lruvec, struct folio *folio)
+ 	lruvec_del_folio(lruvec, folio);
+ 	folio_clear_active(folio);
+ 	folio_clear_referenced(folio);
+-	lruvec_add_folio(lruvec, folio);
++	lruvec_add_deactivated_folio(lruvec, folio);
+ 
+ 	__count_vm_events(PGDEACTIVATE, nr_pages);
+ 	count_memcg_events(lruvec_memcg(lruvec), PGDEACTIVATE, nr_pages);
+-- 
+2.47.3
+

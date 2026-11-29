@@ -1,0 +1,68 @@
+From: Zhao Gongyi <zhaogongyi@bytedance.com>
+Date: Fri, 27 Nov 2026 15:23:40 +0800
+Subject: [PATCH] mm/readahead: read folio order limits under the invalidate
+ lock
+
+Block device mmap readahead can race with set_blocksize(), which updates
+the block size and minimum folio order under the exclusive invalidate
+lock.  page_cache_ra_order() reads the minimum before taking the shared
+lock and can allocate a folio smaller than the new block size.  On the
+buffer-head path this can cause a NULL dereference in guard_bio_eod().
+
+Take the existing shared invalidate lock before computing the folio order
+limits so they stay valid through allocation and I/O submission.
+
+Link: https://patch.msgid.link/20261127072340.73758-1-zhaogongyi@bytedance.com
+Fixes: 47dd67532303 ("block/bdev: lift block size restrictions to 64k")
+Signed-off-by: Zhao Gongyi <zhaogongyi@bytedance.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Jan Kara <jack@suse.cz>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Jens Axboe <axboe@kernel.dk>
+Cc: Jinchao Wang <wangjinchao600@gmail.com>
+Cc: <stable@vger.kernel.org> # 7.3+
+
+ mm/readahead.c |   12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+---
+ mm/readahead.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/mm/readahead.c b/mm/readahead.c
+index afcde1831631..26635a9508a0 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -484,7 +484,7 @@ void page_cache_ra_order(struct readahead_control *ractl,
+ 	struct address_space *mapping = ractl->mapping;
+ 	pgoff_t start = readahead_index(ractl);
+ 	pgoff_t index = start;
+-	unsigned int min_order = mapping_min_folio_order(mapping);
++	unsigned int min_order;
+ 	pgoff_t limit = (i_size_read(mapping->host) - 1) >> PAGE_SHIFT;
+ 	pgoff_t mark;
+ 	unsigned int nofs;
+@@ -506,15 +506,17 @@ void page_cache_ra_order(struct readahead_control *ractl,
+ 		mark = ULONG_MAX;
+ 	}
+ 
++	/* See comment in page_cache_ra_unbounded() */
++	nofs = memalloc_nofs_save();
++	filemap_invalidate_lock_shared(mapping);
++
++	/* Serialize with set_blocksize() updating the minimum folio order. */
++	min_order = mapping_min_folio_order(mapping);
+ 	new_order = min(mapping_max_folio_order(mapping), new_order);
+ 	new_order = min_t(unsigned int, new_order, ilog2(ra->size));
+ 	new_order = max(new_order, min_order);
+-
+ 	ra->order = new_order;
+ 
+-	/* See comment in page_cache_ra_unbounded() */
+-	nofs = memalloc_nofs_save();
+-	filemap_invalidate_lock_shared(mapping);
+ 	/*
+ 	 * If the new_order is greater than min_order and index is
+ 	 * already aligned to new_order, then this will be noop as index
+-- 
+2.47.3
+
