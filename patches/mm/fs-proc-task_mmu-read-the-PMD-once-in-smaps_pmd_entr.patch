@@ -1,0 +1,105 @@
+From: Usama Arif <usama.arif@linux.dev>
+Date: Wed, 25 Nov 2026 03:49:57 -0800
+Subject: [PATCH] fs/proc/task_mmu: read the PMD once in smaps_pmd_entry()
+
+Patch series "fs/proc/task_mmu: smaps fixes for non-present and
+device-private PMDs", v4.
+
+This series contains two fixes for the smaps PMD path, plus the cleanup
+they build on. They were extracted from the work on PMD swap entries for
+anonymous THPs [1] and can be merged independently.
+
+1. Read the PMD once in smaps_pmd_entry(), the way smaps_pte_entry()
+   already does. No functional change.
+
+2. Stop reading the accessed and dirty bits out of a non-present PMD
+   in smaps, where they encode the softleaf entry rather than
+   accessed/dirty state.
+
+3. Account device-private PMDs using mapcounts in smaps, matching the
+   PTE path. Shared mappings get proportional PSS, and exclusive
+   mappings are counted as private.
+
+
+This patch (of 3):
+
+smaps_pmd_entry() dereferences the pmd pointer six times. Read it once
+into a local with pmdp_get(), the way smaps_pte_entry() already does
+with ptep_get(), so that every test sees the same value.
+
+No functional change intended.
+
+Link: https://lore.kernel.org/20261125115014.4014507-1-usama.arif@linux.dev
+Link: https://patch.msgid.link/20261125115014.4014507-2-usama.arif@linux.dev
+Signed-off-by: Usama Arif <usama.arif@linux.dev>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Reviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Nico Pache <nico.pache@linux.dev>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Jann Horn <jannh@google.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Ryan Roberts <ryan.roberts@arm.com>
+Cc: Dev Jain <dev.jain@arm.com>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Chris Down <chris@chrisdown.name>
+
+ fs/proc/task_mmu.c |   11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+---
+ fs/proc/task_mmu.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index 0f1268f107e2..2cee590f7647 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -1022,14 +1022,15 @@ static void smaps_pmd_entry(pmd_t *pmd, unsigned long addr,
+ 	struct page *page = NULL;
+ 	bool present = false;
+ 	struct folio *folio;
++	const pmd_t pmdval = pmdp_get(pmd);
+ 
+-	if (pmd_none(*pmd))
++	if (pmd_none(pmdval))
+ 		return;
+-	if (pmd_present(*pmd)) {
+-		page = vm_normal_page_pmd(vma, addr, *pmd);
++	if (pmd_present(pmdval)) {
++		page = vm_normal_page_pmd(vma, addr, pmdval);
+ 		present = true;
+ 	} else if (unlikely(thp_migration_supported())) {
+-		const softleaf_t entry = softleaf_from_pmd(*pmd);
++		const softleaf_t entry = softleaf_from_pmd(pmdval);
+ 
+ 		if (softleaf_has_pfn(entry))
+ 			page = softleaf_to_page(entry);
+@@ -1046,7 +1047,7 @@ static void smaps_pmd_entry(pmd_t *pmd, unsigned long addr,
+ 	else
+ 		mss->file_thp += HPAGE_PMD_SIZE;
+ 
+-	smaps_account(mss, page, true, pmd_young(*pmd), pmd_dirty(*pmd),
++	smaps_account(mss, page, true, pmd_young(pmdval), pmd_dirty(pmdval),
+ 		      locked, present);
+ }
+ #else
+-- 
+2.47.3
+

@@ -1,0 +1,72 @@
+From: Usama Arif <usama.arif@linux.dev>
+Date: Wed, 25 Nov 2026 03:49:59 -0800
+Subject: [PATCH] fs/proc/task_mmu: account device-private PMDs as present in
+ smaps
+
+Device-private PMDs represent mapped pages, but smaps_pmd_entry()
+passes present=false to smaps_account(). That treats them like migration
+entries: mapcounts are ignored, PSS is charged in full, and exclusive
+mappings are accounted as shared.
+
+Match smaps_pte_entry() and mark device-private PMDs as present so
+smaps_account() uses mapcounts for PSS and private/shared accounting.
+
+Link: https://patch.msgid.link/20261125115014.4014507-4-usama.arif@linux.dev
+Fixes: a30b48bf1b24 ("mm/migrate_device: implement THP migration of zone device pages")
+Signed-off-by: Usama Arif <usama.arif@linux.dev>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Reviewed-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Cc: Nico Pache <nico.pache@linux.dev>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Jann Horn <jannh@google.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Ryan Roberts <ryan.roberts@arm.com>
+Cc: Dev Jain <dev.jain@arm.com>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Chris Down <chris@chrisdown.name>
+Cc: <stable@vger.kernel.org>
+
+ fs/proc/task_mmu.c |    5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+---
+ fs/proc/task_mmu.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index 8578e323f835..0d1c941790b0 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -1034,8 +1034,11 @@ static void smaps_pmd_entry(pmd_t *pmd, unsigned long addr,
+ 	} else if (unlikely(thp_migration_supported())) {
+ 		const softleaf_t entry = softleaf_from_pmd(pmdval);
+ 
+-		if (softleaf_has_pfn(entry))
++		if (softleaf_has_pfn(entry)) {
++			if (softleaf_is_device_private(entry))
++				present = true;
+ 			page = softleaf_to_page(entry);
++		}
+ 	}
+ 	if (IS_ERR_OR_NULL(page))
+ 		return;
+-- 
+2.47.3
+

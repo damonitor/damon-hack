@@ -1,0 +1,188 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Wed, 25 Nov 2026 23:33:03 +0100
+Subject: [PATCH] mm/hugetlb: free surplus folios of other nodes on free
+
+Surplus hugetlb folios are accounted per node, but reservations are
+global. When free_huge_folio() frees a hugetlb folio whose node doesn't
+have any surplus folios, we currently keep it as a free hugetlb folio.
+
+However, we might then have surplus folios on other nodes that are no
+longer required for the global reservations.
+
+This can be reproduced with two NUMA nodes, nr_hugepages=1 on node 0 and
+nr_overcommit_hugepages=1:
+
+ (1) Allocate the single hugetlb folio on node 0 from the pool.
+ (2) With MPOL_BIND to node 1, mmap(MAP_SHARED) a hugetlb memfd that
+     needs a single folio. This will reserve + allocate a surplus folio
+     on node 1.
+ (3) Free the folio from (1).
+ (4) With MPOL_BIND to node 0, fault in the folio of the memfd, which
+     consumes the reservation and allocates node 0's free folio, and
+     immediately punch a hole, freeing the folio without restoring the
+     reservation. Node 0 has no surplus folios, so the folio is kept.
+
+The pool ends up with a free surplus folio on node 1 that nobody
+reserved:
+
+  HugePages_Total:       2
+  HugePages_Free:        2
+  HugePages_Rsvd:        0
+  HugePages_Surp:        1
+
+Let's fix it by freeing a surplus folio of another node when
+free_huge_folio() keeps a folio whose node has no surplus folios, using
+the same rule as for the folio's own node: the free folios cover all
+reservations without it.
+
+With this fix, the surplus folio is already freed in (3), as the two
+free folios then exceed the single reservation, and we correctly end up
+with a single free folio on node 0 and no surplus folios.
+
+Note that the freed surplus folio might have been required by a task
+that was bound to that node. But we don't care about that: reservations
+are inherently not NUMA aware, and anybody who needs guarantees on
+specific nodes has to preallocate, like QEMU does, for example.
+
+This has low urgency.
+
+Link: https://patch.msgid.link/20261125-hugetlb_fixes_2-v1-5-db27fd2f71a8@kernel.org
+Fixes: 7893d1d505d5 ("hugetlb: Try to grow hugetlb pool for MAP_PRIVATE mappings")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Tested-by: Hongfu Li <lihongfu@kylinos.cn>
+  Link: https://lore.kernel.org/411be3f3-4b35-4bd2-bacc-af5596aa98b3@kylinos.cn
+Reviewed-by: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Mike Kravetz <mike.kravetz@oracle.com>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Mel Gorman <mel@csn.ul.ie>
+Cc: Dave McCracken <dave.mccracken@oracle.com>
+Cc: Andy Whitcroft <apw@shadowen.org>
+Cc: Adam Litke <agl@us.ibm.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Jann Horn <jannh@google.com>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Wanpeng Li <liwanp@linux.vnet.ibm.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: Kenneth W Chen <kenneth.w.chen@intel.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@logfs.org>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@linux.vnet.ibm.com>
+Cc: KAMEZAWA Hiroyuki <kamezawa.hiroyu@jp.fujitsu.com>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Sasha Levin <sasha.levin@oracle.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Wanpeng Li <liwp.linux@gmail.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: luojiajun <luojiajun3@huawei.com>
+Cc: Josef Bacik <josef@toxicpanda.com>
+Cc: Daehyeon Ko <4ncienth@gmail.com>
+Cc: Ackerley Tng <ackerleytng@google.com>
+Cc: "Oscar Salvador (SUSE)" <osalvador@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/hugetlb.c |   31 +++++++++++++++++++++++++------
+ 1 file changed, 25 insertions(+), 6 deletions(-)
+---
+ mm/hugetlb.c | 31 +++++++++++++++++++++++++------
+ 1 file changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index c7f9112cd7b5..4692090ffefe 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -142,6 +142,8 @@ static void hugetlb_unmap_range(struct mmu_gather *tlb,
+ 				unsigned long end, struct folio *folio,
+ 				zap_flags_t zap_flags);
+ static struct resv_map *vma_resv_map(struct vm_area_struct *vma);
++static struct folio *remove_pool_hugetlb_folio(struct hstate *h,
++		nodemask_t *nodes_allowed, bool acct_surplus);
+ 
+ static inline bool subpool_is_free(struct hugepage_subpool *spool)
+ {
+@@ -1760,6 +1762,7 @@ void free_huge_folio(struct folio *folio)
+ 	struct hstate *h = folio_hstate(folio);
+ 	int nid = folio_nid(folio);
+ 	struct hugepage_subpool *spool = hugetlb_folio_subpool(folio);
++	struct folio *surplus_folio = NULL;
+ 	bool restore_reserve;
+ 	unsigned long flags;
+ 
+@@ -1808,19 +1811,35 @@ void free_huge_folio(struct folio *folio)
+ 		folio_clear_hugetlb_temporary(folio);
+ 		spin_unlock_irqrestore(&hugetlb_lock, flags);
+ 		update_and_free_hugetlb_folio(h, folio, true);
++		return;
+ 	} else if (h->surplus_huge_pages_node[nid] &&
+ 		   h->free_huge_pages >= h->resv_huge_pages) {
+ 		/* Free this surplus folio that is not required globally. */
+ 		remove_hugetlb_folio(h, folio, true);
+ 		spin_unlock_irqrestore(&hugetlb_lock, flags);
+ 		update_and_free_hugetlb_folio(h, folio, true);
+-	} else {
+-		mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
+-				    -(long)pages_per_huge_page(h));
+-		arch_clear_hugetlb_flags(folio);
+-		enqueue_hugetlb_folio(h, folio);
+-		spin_unlock_irqrestore(&hugetlb_lock, flags);
++		return;
+ 	}
++
++	mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
++			    -(long)pages_per_huge_page(h));
++	arch_clear_hugetlb_flags(folio);
++	enqueue_hugetlb_folio(h, folio);
++
++	/*
++	 * This is not a surplus folio on this node, but we might have surplus
++	 * folios on other nodes that are no longer required, as reservations
++	 * are global and surplus folios are per node. So free another folio
++	 * instead.
++	 */
++	if (h->surplus_huge_pages &&
++	    h->free_huge_pages > h->resv_huge_pages)
++		surplus_folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY],
++							  /* acct_surplus= */ true);
++	spin_unlock_irqrestore(&hugetlb_lock, flags);
++	/* We might be in atomic context, but freeing might need vmemmap pages. */
++	if (surplus_folio)
++		update_and_free_hugetlb_folio(h, surplus_folio, true);
+ }
+ 
+ /*
+-- 
+2.47.3
+

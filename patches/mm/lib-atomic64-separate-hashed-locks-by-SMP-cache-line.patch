@@ -1,0 +1,44 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sun, 29 Nov 2026 14:15:31 -0800
+Subject: [PATCH] lib/atomic64: separate hashed locks by SMP cache line
+
+On machines where SMP_CACHE_BYTES exceeds L1_CACHE_BYTES, two hashed
+atomic64 locks can occupy the same shared cache line.  Concurrent atomic64
+operations on unrelated values then cause avoidable cache-line transfers
+between CPUs.  This affects performance, not the correctness of the locks.
+
+The array is aligned to SMP_CACHE_BYTES, but each union is only
+L1_CACHE_BYTES long.  Align the element type to SMP_CACHE_BYTES and remove
+the redundant padding.  On affected ARC configurations using generic
+atomic64 operations, this separates the locks.  On !SMP, the type needs no
+cache-line padding, so the 16-element array also consumes less memory.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Mark Rutland <mark.rutland@arm.com>
+
+ lib/atomic64.c |    5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+---
+ lib/atomic64.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/lib/atomic64.c b/lib/atomic64.c
+index 1a72bba36d24..a0032156fcea 100644
+--- a/lib/atomic64.c
++++ b/lib/atomic64.c
+@@ -24,10 +24,9 @@
+ /*
+  * Ensure each lock is in a separate cacheline.
+  */
+-static union {
++static struct {
+ 	arch_spinlock_t lock;
+-	char pad[L1_CACHE_BYTES];
+-} atomic64_lock[NR_LOCKS] __cacheline_aligned_in_smp = {
++} ____cacheline_aligned_in_smp atomic64_lock[NR_LOCKS] __cacheline_aligned_in_smp = {
+ 	[0 ... (NR_LOCKS - 1)] = {
+ 		.lock =  __ARCH_SPIN_LOCK_UNLOCKED,
+ 	},
+-- 
+2.47.3
+

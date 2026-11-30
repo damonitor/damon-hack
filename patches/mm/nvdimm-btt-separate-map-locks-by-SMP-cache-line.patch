@@ -1,0 +1,57 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sun, 29 Nov 2026 14:15:31 -0800
+Subject: [PATCH] nvdimm/btt: separate map locks by SMP cache line
+
+Where SMP_CACHE_BYTES exceeds L1_CACHE_BYTES, BTT's map locks can share
+a cache line. Concurrent operations protected by different map locks
+then cause avoidable cache-line transfers between CPUs. This affects
+performance, not the correctness of the locks.
+
+struct aligned_lock pads each element to L1_CACHE_BYTES, but the shared
+cache line can be larger. Align the type to SMP_CACHE_BYTES on SMP and
+remove the redundant padding member. The array allocation size is a
+multiple of the element size; kmalloc() guarantees the corresponding
+alignment for that size. On !SMP, each element shrinks to the size of
+spinlock_t, reducing the memory consumed by the map-lock array.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Vishal Verma <vishal.l.verma@intel.com>
+Cc: Dave Jiang <dave.jiang@intel.com>
+Cc: Alison Schofield <alison.schofield@intel.com>
+Cc: Ira Weiny <iweiny@kernel.org>
+
+ drivers/nvdimm/btt.h |    8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+---
+ drivers/nvdimm/btt.h | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/nvdimm/btt.h b/drivers/nvdimm/btt.h
+index 1ed245c18250..1c60c32973cb 100644
+--- a/drivers/nvdimm/btt.h
++++ b/drivers/nvdimm/btt.h
+@@ -7,6 +7,7 @@
+ #ifndef _LINUX_BTT_H
+ #define _LINUX_BTT_H
+ 
++#include <linux/cache.h>
+ #include <linux/types.h>
+ 
+ #define BTT_SIG_LEN 16
+@@ -122,11 +123,8 @@ struct free_entry {
+ };
+ 
+ struct aligned_lock {
+-	union {
+-		spinlock_t lock;
+-		u8 cacheline_padding[L1_CACHE_BYTES];
+-	};
+-};
++	spinlock_t lock;
++} ____cacheline_aligned_in_smp;
+ 
+ /**
+  * struct arena_info - handle for an arena
+-- 
+2.47.3
+

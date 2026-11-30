@@ -1,0 +1,143 @@
+From: Chris Mason <mason@kernel.org>
+Date: Wed, 25 Nov 2026 23:33:18 +0100
+Subject: [PATCH] mm/hugetlb: resolve protnone faults without a uffd bit
+
+hugetlb_fault() only restores the protection of protnone entries that
+have the uffd bit set, assuming that accessible VMAs cannot have other
+protnone entries. If such an entry existed nevertheless, any access to
+it would result in an endless fault loop.
+
+We are not aware of a way to trigger this: paths that drop the uffd bit
+(fork(), mremap(), unregistering) restore the protection, and
+remove_migration_pte() only drops the uffd bit for writable migration
+entries, which cannot be created from protnone entries.
+
+Let's be defensive and make any protnone entry in an accessible VMA
+accessible again, unless it is an RWP fault that has to be reported to
+user space, like do_numa_page() does for small folios.
+
+[david@kernel.org: adjust comments and description]
+Link: https://patch.msgid.link/20261125-hugetlb_fixes_2-v1-20-db27fd2f71a8@kernel.org
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Mike Kravetz <mike.kravetz@oracle.com>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Mel Gorman <mel@csn.ul.ie>
+Cc: Dave McCracken <dave.mccracken@oracle.com>
+Cc: Andy Whitcroft <apw@shadowen.org>
+Cc: Adam Litke <agl@us.ibm.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Jann Horn <jannh@google.com>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Wanpeng Li <liwanp@linux.vnet.ibm.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: Kenneth W Chen <kenneth.w.chen@intel.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@logfs.org>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@linux.vnet.ibm.com>
+Cc: KAMEZAWA Hiroyuki <kamezawa.hiroyu@jp.fujitsu.com>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Sasha Levin <sasha.levin@oracle.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Wanpeng Li <liwp.linux@gmail.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: luojiajun <luojiajun3@huawei.com>
+Cc: Josef Bacik <josef@toxicpanda.com>
+Cc: Daehyeon Ko <4ncienth@gmail.com>
+Cc: Ackerley Tng <ackerleytng@google.com>
+Cc: "Oscar Salvador (SUSE)" <osalvador@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+
+ mm/hugetlb.c |   27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+---
+ mm/hugetlb.c | 27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index c3a5e63dde6b..2108f1d60d5b 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -6332,32 +6332,33 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
+ 	}
+ 
+ 	/*
+-	 * Protnone hugetlb PTEs with the uffd bit are used by
+-	 * userfaultfd RWP for access tracking. Plain PROT_NONE (without the
+-	 * marker) is not an RWP fault and is not expected on hugetlb (no
+-	 * NUMA hinting), so let normal hugetlb fault handling proceed.
++	 * Protnone hugetlb PTEs with the uffd bit are used by userfaultfd RWP
++	 * for access tracking. Without the bit there is nothing to report, so
++	 * just make the PTE accessible.
+ 	 */
+-	if (pte_protnone(vmf.orig_pte) && vma_is_accessible(vma) &&
+-	    huge_pte_uffd(vmf.orig_pte)) {
++	if (pte_protnone(vmf.orig_pte) && vma_is_accessible(vma)) {
+ 		spinlock_t *ptl;
+ 		pte_t pte;
+ 
+ 		/* Sync: drop hugetlb locks before blocking in handle_userfault() */
+-		if (userfaultfd_rwp(vma) && !userfaultfd_rwp_async(vma))
++		if (huge_pte_uffd(vmf.orig_pte) && userfaultfd_rwp(vma) &&
++		    !userfaultfd_rwp_async(vma))
+ 			return hugetlb_handle_userfault(&vmf, mapping, VM_UFFD_RWP);
+ 
+ 		ptl = huge_pte_lock(h, mm, vmf.pte);
+ 		pte = huge_ptep_get(mm, vmf.address, vmf.pte);
+-		/*
+-		 * TODO: fix all cases where uffd PTE bits remain in VMAs that
+-		 * are no longer registered with uffd.
+-		 */
+-		if (pte_protnone(pte) && huge_pte_uffd(pte)) {
++		if (pte_same(pte, vmf.orig_pte)) {
+ 			unsigned int shift = huge_page_shift(h);
+ 
+ 			pte = huge_pte_modify(pte, vma->vm_page_prot);
+ 			pte = arch_make_huge_pte(pte, shift, vma->vm_flags);
+-			/* huge_pte_modify() preserves _PAGE_UFFD; drop it on resolution */
++			/*
++			 * huge_pte_modify() preserves _PAGE_UFFD; drop it on
++			 * resolution.
++			 *
++			 * TODO: fix all cases where uffd PTE bits remain in VMAs
++			 * that are no longer registered with uffd.
++			 */
+ 			pte = huge_pte_clear_uffd(pte);
+ 			pte = pte_mkyoung(pte);
+ 			/*
+-- 
+2.47.3
+
