@@ -1,0 +1,68 @@
+From: Chris Mason <mason@kernel.org>
+Date: Sun, 29 Nov 2026 18:25:07 +0200
+Subject: [PATCH] mm/userfaultfd: account memory allocated for unmap events
+
+Patch series "mm/userfaultfd: fixes for unmap and fork events".
+
+These are two small fixes for userfaultfd events.
+
+The first patch charges the memory allocated for unmap events to a memory
+cgroup, so that these events can't be abused to bypass memcg memory limits.
+
+The second patch fixes a purely theoretical deadlock in the handling of
+fork events. So many unlikely things have to happen at the same time that
+it's hard to imagine anybody hitting it in real life, but it's easy to fix.
+
+
+This patch (of 2):
+
+When memory registered with UFFD_FEATURE_EVENT_UNMAP is unmapped,
+userfaultfd_unmap_prep() allocates a small structure for each userfaultfd
+context that should be notified. These structures are usually freed only
+after the monitor reads the events, so userspace controls how many of them
+are allocated and how long they stay around.
+
+They are allocated with GFP_KERNEL, so this memory is not charged to any
+memory cgroup and memory cgroup limits don't apply to it.
+
+Use GFP_KERNEL_ACCOUNT to charge this memory to the memory cgroup of the
+task that does the unmap.
+
+When the memory cgroup reaches its limit, the allocation can now trigger
+reclaim or the OOM killer there. If the charge fails, it is handled in the
+same way as any other failure of this allocation.
+
+[rppt@kernel.org: rewrote the changelog]
+Link: https://lore.kernel.org/20261129-fixes-uffd-fork-acct-v1-0-f39cc449d92c@kernel.org
+Link: https://patch.msgid.link/20261129-fixes-uffd-fork-acct-v1-1-f39cc449d92c@kernel.org
+Fixes: 897ab3e0c49e ("userfaultfd: non-cooperative: add event for memory unmaps")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Cc: Peter Xu <peterx@redhat.com>
+
+ mm/userfaultfd.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+---
+ mm/userfaultfd.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 6bcc4ae26280..585e4558f589 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -3267,7 +3267,7 @@ int userfaultfd_unmap_prep(struct vm_area_struct *vma, unsigned long start,
+ 	    has_unmap_ctx(ctx, unmaps, start, end))
+ 		return 0;
+ 
+-	unmap_ctx = kzalloc_obj(*unmap_ctx);
++	unmap_ctx = kzalloc_obj(*unmap_ctx, GFP_KERNEL_ACCOUNT);
+ 	if (!unmap_ctx)
+ 		return -ENOMEM;
+ 
+-- 
+2.47.3
+

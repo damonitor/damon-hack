@@ -1,0 +1,105 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Sun, 29 Nov 2026 10:05:09 +0100
+Subject: [PATCH] mm/filemap: avoid retrying faults on uffd-wp markers
+
+Patch series "mm/filemap: two smaller fixes".
+
+Two fairly small pagecache-related fixes.
+
+I was surprised to learn under which circumstances ext4 can change the
+maximum folio order of a file, but I guess we just have to support that.
+I have a related khugepaged fix coming up.
+
+
+This patch (of 2):
+
+filemap_fault_recheck_pte_none() avoids unnecessary major faults in
+mlocked mappings by checking whether an apparently empty PTE was only
+temporarily cleared. If the PTE is no longer empty, it returns
+VM_FAULT_NOPAGE to retry the fault before populating the page cache.
+
+However, filemap_fault() can also be reached with an uffd-wp marker in
+vmf->orig_pte. If the page is absent from the page cache, the recheck
+treats the nonempty marker as a reason to retry, but the marker remains
+unchanged.
+
+Consequently, the fault repeats indefinitely.
+
+This can be reproduced by mapping a fresh sparse regular file, applying
+mlock2(MLOCK_ONFAULT), registering for async uffd-wp and write-protecting
+the unpopulated mapping. A read from the mapping then fails to complete.
+
+Let's fix it by checking pte_present() instead, allowing marker faults to
+populate the page cache while still detecting temporarily cleared
+mappings, including NUMA hinting PTEs, and by renaming the helper
+accordingly.
+
+This has low urgency, as it requires the unusual combination of
+MLOCK_ONFAULT and async uffd-wp.
+
+Link: https://lore.kernel.org/20261129-filemap_fixes-v1-0-1546675e3c97@kernel.org
+Link: https://patch.msgid.link/20261129-filemap_fixes-v1-1-1546675e3c97@kernel.org
+Fixes: 58f327f2ce80 ("filemap: avoid unnecessary major faults in filemap_fault()")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Ying Huang <huang.ying.caritas@gmail.com>
+Cc: Kefeng Wang <wangkefeng.wang@huawei.com>
+Cc: ZhangPeng <zhangpeng362@huawei.com>
+Cc: Hannes Reinecke <hare@suse.de>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Luis Chamberlain <mcgrof@kernel.org>
+Cc: John Garry <john.garry@linux.dev>
+Cc: Zhang Yi <yi.zhang@huawei.com>
+Cc: Baokun Li <libaokun1@huawei.com>
+Cc: Ojaswin Mujoo <ojaswin@linux.ibm.com>
+Cc: Theodore Ts'o <tytso@mit.edu>
+Cc: Chris Mason <mason@kernel.org>
+Cc: <stable@vger.kernel.org>
+
+ mm/filemap.c |    8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+---
+ mm/filemap.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 27350fba41a4..64eefcdb24b3 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3529,7 +3529,7 @@ static struct file *do_async_mmap_readahead(struct vm_fault *vmf,
+ 	return fpin;
+ }
+ 
+-static vm_fault_t filemap_fault_recheck_pte_none(struct vm_fault *vmf)
++static vm_fault_t filemap_fault_recheck_pte_present(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	vm_fault_t ret = 0;
+@@ -3560,11 +3560,11 @@ static vm_fault_t filemap_fault_recheck_pte_none(struct vm_fault *vmf)
+ 	if (unlikely(!ptep))
+ 		return VM_FAULT_NOPAGE;
+ 
+-	if (unlikely(!pte_none(ptep_get_lockless(ptep)))) {
++	if (unlikely(pte_present(ptep_get_lockless(ptep)))) {
+ 		ret = VM_FAULT_NOPAGE;
+ 	} else {
+ 		spin_lock(vmf->ptl);
+-		if (unlikely(!pte_none(ptep_get(ptep))))
++		if (unlikely(pte_present(ptep_get(ptep))))
+ 			ret = VM_FAULT_NOPAGE;
+ 		spin_unlock(vmf->ptl);
+ 	}
+@@ -3629,7 +3629,7 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
+ 			mapping_locked = true;
+ 		}
+ 	} else {
+-		ret = filemap_fault_recheck_pte_none(vmf);
++		ret = filemap_fault_recheck_pte_present(vmf);
+ 		if (unlikely(ret))
+ 			return ret;
+ 
+-- 
+2.47.3
+
