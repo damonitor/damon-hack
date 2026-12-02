@@ -1,0 +1,136 @@
+From: Max Kellermann <max.kellermann@ionos.com>
+Date: Mon, 23 Nov 2026 14:51:58 +0100
+Subject: [PATCH] mm/mglru: cache the last memcg node, make tail insertion
+ constant time
+
+Rotating or onlining a memcg currently uses hlist_nulls_add_tail_rcu()
+which walks the destination bin to find its tail while holding
+`memcg_lru.lock` with interrupts disabled.  With thousands of cgroups,
+this takes a long time and causes severe lock contention.
+
+Cache a pointer to each bin's last node, making tail insertion O(1).
+This requires remembering the bin number (but the new struct field
+occupies a hole, so it does not grow).
+
+In a micro benchmark that creates 1500 cgroups and repeatedly writes
+`1024M swappiness=0` to `memory.reclaim` in 8 threads, the request
+rate increases by a factor of 9.5 and the average duration of each
+write request is reduced by 89%.
+
+All writes return EAGAIN in both runs; the benchmark measures the cost
+of reclaim attempts that cannot meet their requested target, not
+reclaimed throughput.
+
+Link: https://patch.msgid.link/20261123135200.4086519-4-max.kellermann@ionos.com
+Fixes: e4dde56cd208 ("mm: multi-gen LRU: per-node lru_gen_folio lists")
+Signed-off-by: Max Kellermann <max.kellermann@ionos.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: "Paul E. McKenney" <paulmck@kernel.org>
+Cc: Ridong Chen <ridong.chen@linux.dev>
+
+ include/linux/mmzone.h |    4 ++++
+ mm/vmscan.c            |   26 ++++++++++++++++++++++++--
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+---
+ include/linux/mmzone.h |  4 ++++
+ mm/vmscan.c            | 26 ++++++++++++++++++++++++--
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index 14c58bbd1606..d65c75f46562 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -622,6 +622,8 @@ struct lru_gen_folio {
+ 	u8 gen;
+ 	/* the list segment this lru_gen_folio belongs to */
+ 	u8 seg;
++	/* the memcg bin, protected by memcg_lru.lock */
++	u8 bin;
+ 	/* per-node lru_gen_folio list for global reclaim */
+ 	struct hlist_nulls_node list;
+ };
+@@ -715,6 +717,8 @@ struct lru_gen_memcg {
+ 	unsigned long nr_memcgs[MEMCG_NR_GENS];
+ 	/* per-node lru_gen_folio list for global reclaim */
+ 	struct hlist_nulls_head	fifo[MEMCG_NR_GENS][MEMCG_NR_BINS];
++	/* last entry in each bin, or NULL if empty */
++	struct hlist_nulls_node *tail[MEMCG_NR_GENS][MEMCG_NR_BINS];
+ 	/* protects the above */
+ 	spinlock_t lock;
+ };
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 379f697cf941..8036faebd386 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4722,18 +4722,38 @@ static void lru_gen_add_memcg(struct lru_gen_memcg *memcg_lru,
+ 			      int gen, int bin)
+ {
+ 	struct hlist_nulls_head *head = &memcg_lru->fifo[gen][bin];
++	struct hlist_nulls_node *last = memcg_lru->tail[gen][bin];
+ 
+ 	lockdep_assert_held(&memcg_lru->lock);
+ 
+-	hlist_nulls_add_tail_rcu(&lrugen->list, head);
++	VM_WARN_ON_ONCE((!last) != hlist_nulls_empty(head));
++
++	lrugen->bin = bin;
++
++	if (!last)
++		hlist_nulls_add_head_rcu(&lrugen->list, head);
++	else
++		hlist_nulls_add_behind_last_rcu(&lrugen->list, last);
++
++	memcg_lru->tail[gen][bin] = &lrugen->list;
+ }
+ 
+ static void lru_gen_del_memcg(struct lru_gen_memcg *memcg_lru,
+ 			      struct lru_gen_folio *lrugen,
+ 			      int gen)
+ {
++	const int bin = lrugen->bin;
++	struct hlist_nulls_head *head = &memcg_lru->fifo[gen][bin];
++
+ 	lockdep_assert_held(&memcg_lru->lock);
+ 
++	/* pprev points to head->first for the only entry, otherwise prev->next. */
++	if (memcg_lru->tail[gen][bin] == &lrugen->list)
++		memcg_lru->tail[gen][bin] = lrugen->list.pprev == &head->first
++			? NULL
++			: container_of(lrugen->list.pprev, struct hlist_nulls_node, next);
++
++	/* Keep next intact for readers that still hold this entry. */
+ 	hlist_nulls_del_init_rcu(&lrugen->list);
+ }
+ 
+@@ -6401,8 +6421,10 @@ void lru_gen_init_pgdat(struct pglist_data *pgdat)
+ 	spin_lock_init(&pgdat->memcg_lru.lock);
+ 
+ 	for (i = 0; i < MEMCG_NR_GENS; i++) {
+-		for (j = 0; j < MEMCG_NR_BINS; j++)
++		for (j = 0; j < MEMCG_NR_BINS; j++) {
+ 			INIT_HLIST_NULLS_HEAD(&pgdat->memcg_lru.fifo[i][j], i);
++			pgdat->memcg_lru.tail[i][j] = NULL;
++		}
+ 	}
+ }
+ 
+-- 
+2.47.3
+

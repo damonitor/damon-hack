@@ -1,0 +1,102 @@
+From: Max Kellermann <max.kellermann@ionos.com>
+Date: Mon, 23 Nov 2026 14:51:57 +0100
+Subject: [PATCH] mm/vmscan: move code to lru_gen_{add,del}_memcg()
+
+Preparation for the following patch that adds tail caching.
+
+For simplicity, hlist_nulls_del_init_rcu() is now always used, which
+is also valid during rotation, because the entry is immediately
+reinserted under `memcg_lru.lock`.
+
+Link: https://patch.msgid.link/20261123135200.4086519-3-max.kellermann@ionos.com
+Signed-off-by: Max Kellermann <max.kellermann@ionos.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: "Paul E. McKenney" <paulmck@kernel.org>
+Cc: Ridong Chen <ridong.chen@linux.dev>
+
+ mm/vmscan.c |   28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+---
+ mm/vmscan.c | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 6181e407eee4..379f697cf941 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4717,6 +4717,26 @@ enum {
+ 	MEMCG_LRU_YOUNG,
+ };
+ 
++static void lru_gen_add_memcg(struct lru_gen_memcg *memcg_lru,
++			      struct lru_gen_folio *lrugen,
++			      int gen, int bin)
++{
++	struct hlist_nulls_head *head = &memcg_lru->fifo[gen][bin];
++
++	lockdep_assert_held(&memcg_lru->lock);
++
++	hlist_nulls_add_tail_rcu(&lrugen->list, head);
++}
++
++static void lru_gen_del_memcg(struct lru_gen_memcg *memcg_lru,
++			      struct lru_gen_folio *lrugen,
++			      int gen)
++{
++	lockdep_assert_held(&memcg_lru->lock);
++
++	hlist_nulls_del_init_rcu(&lrugen->list);
++}
++
+ static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
+ {
+ 	int seg;
+@@ -4743,8 +4763,8 @@ static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
+ 	WRITE_ONCE(lruvec->lrugen.seg, seg);
+ 	WRITE_ONCE(lruvec->lrugen.gen, new);
+ 
+-	hlist_nulls_del_rcu(&lruvec->lrugen.list);
+-	hlist_nulls_add_tail_rcu(&lruvec->lrugen.list, &pgdat->memcg_lru.fifo[new][bin]);
++	lru_gen_del_memcg(&pgdat->memcg_lru, &lruvec->lrugen, old);
++	lru_gen_add_memcg(&pgdat->memcg_lru, &lruvec->lrugen, new, bin);
+ 
+ 	pgdat->memcg_lru.nr_memcgs[old]--;
+ 	pgdat->memcg_lru.nr_memcgs[new]++;
+@@ -4775,7 +4795,7 @@ void lru_gen_online_memcg(struct mem_cgroup *memcg)
+ 
+ 		lruvec->lrugen.gen = gen;
+ 
+-		hlist_nulls_add_tail_rcu(&lruvec->lrugen.list, &pgdat->memcg_lru.fifo[gen][bin]);
++		lru_gen_add_memcg(&pgdat->memcg_lru, &lruvec->lrugen, gen, bin);
+ 		pgdat->memcg_lru.nr_memcgs[gen]++;
+ 
+ 		spin_unlock_irq(&pgdat->memcg_lru.lock);
+@@ -4798,7 +4818,7 @@ void lru_gen_release_memcg(struct mem_cgroup *memcg)
+ 
+ 		gen = lruvec->lrugen.gen;
+ 
+-		hlist_nulls_del_init_rcu(&lruvec->lrugen.list);
++		lru_gen_del_memcg(&pgdat->memcg_lru, &lruvec->lrugen, gen);
+ 		pgdat->memcg_lru.nr_memcgs[gen]--;
+ 
+ 		if (!pgdat->memcg_lru.nr_memcgs[gen] && gen == get_memcg_gen(pgdat->memcg_lru.seq))
+-- 
+2.47.3
+

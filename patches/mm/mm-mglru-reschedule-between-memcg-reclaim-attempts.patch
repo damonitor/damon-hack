@@ -1,0 +1,75 @@
+From: Max Kellermann <max.kellermann@ionos.com>
+Date: Mon, 23 Nov 2026 14:52:00 +0100
+Subject: [PATCH] mm/mglru: reschedule between memcg reclaim attempts
+
+shrink_one() can return immediately for empty or protected memcgs, and
+try_to_shrink_lruvec() can break out before reaching its
+cond_resched().  A scan through many memcgs can repeatedly rotate
+entries without giving other runnable tasks a scheduling opportunity.
+
+Call cond_resched_tasks_rcu_qs() (as the existing shrink_lruvec() loop
+does) after shrink_one(), while the memcg reference still pins the
+cursor and before reacquiring the RCU read lock.  Also call it between
+bins and nulls-marker retries, covering scans that skip every entry.
+
+Link: https://patch.msgid.link/20261123135200.4086519-6-max.kellermann@ionos.com
+Signed-off-by: Max Kellermann <max.kellermann@ionos.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: "Paul E. McKenney" <paulmck@kernel.org>
+Cc: Ridong Chen <ridong.chen@linux.dev>
+
+ mm/vmscan.c |   11 +++++++++++
+ 1 file changed, 11 insertions(+)
+---
+ mm/vmscan.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index ff6dd381cbf6..443ee5d30531 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -5691,6 +5691,9 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
+ 	gen = get_memcg_gen(READ_ONCE(pgdat->memcg_lru.seq));
+ 	bin = first_bin = get_random_u32_below(MEMCG_NR_BINS);
+ restart:
++	/* Yield between bins/retries that contain only skipped entries. */
++	cond_resched_tasks_rcu_qs();
++
+ 	op = 0;
+ 	memcg = NULL;
+ 
+@@ -5721,6 +5724,14 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
+ 
+ 		op = shrink_one(lruvec, sc);
+ 
++		/*
++		 * Empty or protected memcgs can bypass the
++		 * rescheduling points in page reclaim.  The memcg
++		 * reference pins our cursor while we yield outside
++		 * the RCU read-side critical section.
++		 */
++		cond_resched_tasks_rcu_qs();
++
+ 		rcu_read_lock();
+ 
+ 		if (should_abort_scan(lruvec, sc))
+-- 
+2.47.3
+
