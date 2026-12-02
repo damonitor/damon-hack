@@ -1,0 +1,177 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Fri, 27 Nov 2026 19:45:43 +0000
+Subject: [PATCH] fs/proc/task_mmu: write-protect only with ptrace attach
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The abomination known as PM_SCAN_WP_MATCHING, which makes PAGEMAP_SCAN not
+scan but mutate for eldritch uffd-wp purposes, also lacks a permission
+check when scanning the mm of another process.
+
+It defaults to PTRACE_MODE_READ, which is insufficient for this accursed
+operation.
+
+Therefore actually check for permissions correctly, and also make sure the
+mm is as expected when doing so.
+
+As it stands, a task may currently manipulate page tables of the remote
+process, write-protecting uffd-wp marked pages, allocating page tables and
+splitting THP, and invoking MMU notifiers as needed.
+
+The check is made at the time of the ioctl against its caller, as
+lock_trace() does for other /proc files, rather than at open.
+
+A tracker which passes READ but not ATTACH on another process now gets
+EACCES for PM_SCAN_WP_MATCHING, whether it opened the pagemap file itself
+or was handed the descriptor.
+
+Also update the pagemap documentation to reflect the change.
+
+Link: https://patch.msgid.link/20261127-mlock-madvise-mprotect-ai-fixes-v1-4-e46b2b1eb435@kernel.org
+Fixes: 52526ca7fdb9 ("fs/proc/task_mmu: implement IOCTL to get and optionally clear info about PTEs")
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Pedro Falcato <pfalcato@suse.de>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Jan Harkes <jaharkes@cs.cmu.edu>
+Cc: David Rheinsberg <david@readahead.eu>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Jann Horn <jannh@google.com>
+Cc: Alex Shi <alexs@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Rik van Riel <riel@redhat.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Michał Mirosław <mirq-linux@rere.qmqm.pl>
+Cc: Arnd Bergmann <arnd@arndb.de>
+Cc: Stephen Rothwell <sfr@canb.auug.org.au>
+Cc: Muhammad Usama Anjum <usama.anjum@arm.com>
+Cc: Andrei Vagin <avagin@gmail.com>
+
+ Documentation/admin-guide/mm/pagemap.rst |    4 +
+ fs/proc/task_mmu.c                       |   47 ++++++++++++++++++---
+ 2 files changed, 44 insertions(+), 7 deletions(-)
+---
+ Documentation/admin-guide/mm/pagemap.rst |  4 +-
+ fs/proc/task_mmu.c                       | 47 +++++++++++++++++++++---
+ 2 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/Documentation/admin-guide/mm/pagemap.rst b/Documentation/admin-guide/mm/pagemap.rst
+index 77447c454632..f000296e5ab3 100644
+--- a/Documentation/admin-guide/mm/pagemap.rst
++++ b/Documentation/admin-guide/mm/pagemap.rst
+@@ -240,7 +240,9 @@ in this IOCTL:
+ - Write-protect the pages. The ``PM_SCAN_WP_MATCHING`` is used to write-protect
+   the pages of interest. The ``PM_SCAN_CHECK_WPASYNC`` aborts the operation if
+   non-Async Write Protected pages are found. The ``PM_SCAN_WP_MATCHING`` can be
+-  used with or without ``PM_SCAN_CHECK_WPASYNC``.
++  used with or without ``PM_SCAN_CHECK_WPASYNC``. On the pagemap file of another
++  process, ``PM_SCAN_WP_MATCHING`` requires that the caller is allowed to attach
++  to that process with ptrace. Otherwise the IOCTL fails with ``EACCES``.
+ - Both of those operations can be combined into one atomic operation where we can
+   get and write protect the pages as well.
+ 
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index 0d1c941790b0..4de6814b984f 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -3164,11 +3164,41 @@ static long pagemap_scan_flush_buffer(struct pagemap_scan_private *p)
+ 	return n;
+ }
+ 
+-static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
++/*
++ * Ensure the caller has PTRACE_MODE_ATTACH_FSCREDS permission for wp scan, and
++ * that the file's mm still matches the process's.
++ */
++static int pagemap_scan_check_wp(struct file *file, struct mm_struct *mm)
++{
++	struct task_struct *task;
++	struct mm_struct *task_mm;
++	bool same_mm;
++
++	if (mm == current->mm)
++		return 0;
++
++	task = get_proc_task(file_inode(file));
++	if (!task)
++		return -ESRCH;
++
++	task_mm = mm_access(task, PTRACE_MODE_ATTACH_FSCREDS);
++	put_task_struct(task);
++	if (IS_ERR(task_mm))
++		return PTR_ERR(task_mm);
++
++	same_mm = task_mm == mm;
++	mmput(task_mm);
++
++	return same_mm ? 0 : -EACCES;
++}
++
++static long do_pagemap_scan(struct file *file, unsigned long uarg)
+ {
+ 	struct pagemap_scan_private p = {0};
++	struct mm_struct *mm = file->private_data;
+ 	unsigned long walk_start;
+ 	size_t n_ranges_out = 0;
++	bool scan_wp;
+ 	int ret;
+ 
+ 	if (!mmget_not_zero(mm))
+@@ -3178,6 +3208,13 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
+ 	if (ret)
+ 		goto out_mmput;
+ 
++	scan_wp = p.arg.flags & PM_SCAN_WP_MATCHING;
++	if (scan_wp) {
++		ret = pagemap_scan_check_wp(file, mm);
++		if (ret)
++			goto out_mmput;
++	}
++
+ 	p.masks_of_interest = p.arg.category_mask | p.arg.category_anyof_mask |
+ 			      p.arg.return_mask;
+ 	ret = pagemap_scan_init_bounce_buffer(&p);
+@@ -3199,7 +3236,7 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
+ 			break;
+ 
+ 		/* Protection change for the range is going to happen. */
+-		if (p.arg.flags & PM_SCAN_WP_MATCHING) {
++		if (scan_wp) {
+ 			mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_VMA, 0,
+ 						mm, walk_start, p.arg.end);
+ 			mmu_notifier_invalidate_range_start(&range);
+@@ -3209,7 +3246,7 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
+ 		ret = walk_page_range(mm, walk_start, p.arg.end,
+ 				      &pagemap_scan_ops, &p);
+ 
+-		if (p.arg.flags & PM_SCAN_WP_MATCHING)
++		if (scan_wp)
+ 			mmu_notifier_invalidate_range_end(&range);
+ 
+ 		mmap_read_unlock(mm);
+@@ -3246,11 +3283,9 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
+ static long do_pagemap_cmd(struct file *file, unsigned int cmd,
+ 			   unsigned long arg)
+ {
+-	struct mm_struct *mm = file->private_data;
+-
+ 	switch (cmd) {
+ 	case PAGEMAP_SCAN:
+-		return do_pagemap_scan(mm, arg);
++		return do_pagemap_scan(file, arg);
+ 
+ 	default:
+ 		return -ENOIOCTLCMD;
+-- 
+2.47.3
+

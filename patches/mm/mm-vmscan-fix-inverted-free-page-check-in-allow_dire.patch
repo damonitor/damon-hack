@@ -1,0 +1,63 @@
+From: Zelin Deng <zelin.deng@linux.alibaba.com>
+Date: Mon, 30 Nov 2026 14:46:52 +0800
+Subject: [PATCH] mm: vmscan: fix inverted free page check in
+ allow_direct_reclaim()
+
+Commit 4bd22a7ae574 ("mm: fix duplicate accounting of free pages in
+should_reclaim_retry()") removed the free-page fallback from
+zone_reclaimable_pages() and added an explicit check in
+allow_direct_reclaim().
+
+Before that change, allow_direct_reclaim() skipped a zone only when it had
+neither reclaimable nor free pages.  The new check was inverted: it skips
+a zone when it has no reclaimable pages but does have free pages.  It also
+keeps a zone that has neither, adding its watermark without adding any
+free pages.
+
+As a result, allow_direct_reclaim() can keep returning false and leave
+direct reclaimers throttled even though free pages are available.
+
+Negate the free-page test to restore the previous behavior while keeping
+free pages out of zone_reclaimable_pages().
+
+Link: https://patch.msgid.link/20261130064652.184634-1-zelin.deng@linux.alibaba.com
+Fixes: 4bd22a7ae574 ("mm: fix duplicate accounting of free pages in should_reclaim_retry()")
+Signed-off-by: Zelin Deng <zelin.deng@linux.alibaba.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: liuqiqi <liuqiqi@kylinos.cn>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: <stable@vger.kernel.org>
+
+ mm/vmscan.c |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+---
+ mm/vmscan.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 99cb209797b4..be89bc2528a9 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -6940,7 +6940,8 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
+ 		return true;
+ 
+ 	for_each_managed_zone_pgdat(zone, pgdat, i, ZONE_NORMAL) {
+-		if (!zone_reclaimable_pages(zone) && zone_page_state_snapshot(zone, NR_FREE_PAGES))
++		if (!zone_reclaimable_pages(zone) &&
++		    !zone_page_state_snapshot(zone, NR_FREE_PAGES))
+ 			continue;
+ 
+ 		pfmemalloc_reserve += min_wmark_pages(zone);
+-- 
+2.47.3
+

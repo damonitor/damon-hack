@@ -1,0 +1,78 @@
+From: Nitin Gote <nitin.r.gote@intel.com>
+Date: Tue, 1 Dec 2026 18:36:28 +0530
+Subject: [PATCH] mm/hmm: fix premature -EBUSY in
+ hmm_range_fault_unlocked_timeout()
+
+hmm_range_fault_unlocked_timeout() starts its retry deadline before
+mmu_interval_read_begin() and mmap_read_lock_killable(), and checks it
+before calling hmm_range_fault_locked().  Both calls can sleep for a long
+time if another thread is invalidating or holds mmap_lock for write.
+Today, if that sleep is longer than the timeout, we return -EBUSY without
+even trying the fault, although nothing invalidated our range.
+
+This is seen with igt@xe_exec_threads@threads-hang-*userptr-invalidate*:
+one thread's mmap(MAP_FIXED) holds mmap_lock for write while the xe
+notifier waits for a hung job to time out.  Another thread repinning its
+own userptr waits behind it for more than HMM_RANGE_DEFAULT_TIMEOUT, and
+DRM_IOCTL_XE_EXEC fails with -EBUSY:
+
+  xe/xe_ioctl-CRITICAL: Failed assertion: __xe_exec(fd, exec) == 0
+  xe/xe_ioctl-CRITICAL: error: -16 != 0
+
+Time spent waiting in mmu_interval_read_begin() and
+mmap_read_lock_killable() still counts toward the deadline, but only check
+for expiry after hmm_range_fault_locked() returns -EBUSY with mmap_lock
+still held, i.e.  after an actual invalidation collision.  A long wait
+therefore no longer fails on its own; the fault is always attempted at
+least once.  The deadline is still reset when a fault drops mmap_lock.
+
+For drm_gpusvm_get_pages() this restores the behaviour of the open-coded
+loop the helper replaced, which only checked the deadline after
+hmm_range_fault() returned -EBUSY.
+
+Link: https://patch.msgid.link/20261201130627.3544416-2-nitin.r.gote@intel.com
+Fixes: 121170831228 ("mm/hmm: add hmm_range_fault_unlocked_timeout() for mmap lock-drop support")
+Signed-off-by: Nitin Gote <nitin.r.gote@intel.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Closes: https://gitlab.freedesktop.org/drm/xe/kernel/-/work_items/9096
+Reviewed-by: Stanislav Kinsburskii <skinsburskii@gmail.com>
+Reviewed-by: Jason Gunthorpe <jgg@nvidia.com>
+Cc: Leon Romanovsky <leon@kernel.org>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Thomas Hellstrom <thomas.hellstrom@linux.intel.com>
+
+ mm/hmm.c |   12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+---
+ mm/hmm.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/mm/hmm.c b/mm/hmm.c
+index c6a0654dbad6..4d4d176253d7 100644
+--- a/mm/hmm.c
++++ b/mm/hmm.c
+@@ -823,15 +823,15 @@ int hmm_range_fault_unlocked_timeout(struct hmm_range *range,
+ 			return -EFAULT;
+ 		}
+ 
+-		if (timeout && time_after(jiffies, deadline)) {
+-			mmap_read_unlock(mm);
+-			return -EBUSY;
+-		}
+-
+ 		locked = true;
+ 		ret = hmm_range_fault_locked(range, &locked);
+-		if (locked)
++		if (locked) {
+ 			mmap_read_unlock(mm);
++			/* Only act on an expired deadline after an invalidation collision */
++			if (ret == -EBUSY && timeout &&
++			    time_after(jiffies, deadline))
++				return -EBUSY;
++		}
+ 	} while (ret == -EBUSY);
+ 
+ 	return ret;
+-- 
+2.47.3
+

@@ -1,0 +1,67 @@
+From: Daejun Park <daejun7.park@samsung.com>
+Date: Wed, 4 Nov 2026 18:59:09 +0900
+Subject: [PATCH] mm/page_owner: also check PageTail before reading memcg_data
+
+print_page_owner_memcg() loads memcg_data before it tests PageTail().  In
+the first tail page, memcg_data holds the folio's _nr_pages.  A split can
+make the page a folio between the two loads.  The stale _nr_pages then
+passes the PageTail() test and is used as an objcg pointer.
+
+__split_folio_to_order() stores memcg_data before the smp_wmb() that
+precedes clear_compound_head().  Also test PageTail() before the load,
+with a paired smp_rmb().  Keep the test after the load for a page that
+becomes a tail in between.
+
+Link: https://patch.msgid.link/20261104-kpagecgroup-split-v1-2-f70e947fec85@samsung.com
+Fixes: 4996fc547f5b ("mm: let _folio_nr_pages overlay memcg_data in first tail page")
+Signed-off-by: Daejun Park <daejun7.park@samsung.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Cc: Tao Yi <escape@deepseek.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Nico Pache <nico.pache@linux.dev>
+Cc: Ryan Roberts <ryan.roberts@arm.com>
+Cc: Dev Jain <dev.jain@arm.com>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Usama Arif <usama.arif@linux.dev>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Brendan Jackman <brendan.jackman@linux.dev>
+
+ mm/page_owner.c |    7 +++++++
+ 1 file changed, 7 insertions(+)
+---
+ mm/page_owner.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/mm/page_owner.c b/mm/page_owner.c
+index 02bb304b53cf..4c040a06f314 100644
+--- a/mm/page_owner.c
++++ b/mm/page_owner.c
+@@ -564,6 +564,13 @@ static inline int print_page_owner_memcg(char *kbuf, size_t count, int ret,
+ 	char name[80];
+ 
+ 	rcu_read_lock();
++	if (PageTail(page))
++		goto out_unlock;
++	/*
++	 * Order the memcg_data load after the PageTail() load. Pairs with
++	 * smp_wmb() in __split_folio_to_order().
++	 */
++	smp_rmb();
+ 	memcg_data = READ_ONCE(page->memcg_data);
+ 	if (!memcg_data || PageTail(page))
+ 		goto out_unlock;
+-- 
+2.47.3
+

@@ -1,0 +1,133 @@
+From: Daejun Park <daejun7.park@samsung.com>
+Date: Wed, 4 Nov 2026 18:59:08 +0900
+Subject: [PATCH] mm/huge_memory: set memcg_data before a split page leaves the
+ folio
+
+Patch series "mm: fix memcg_data reads during a THP split".
+
+Tao Yi reported an oops in page_cgroup_ino() while reading
+/proc/kpagecgroup and traced it to the THP split in an RFC [1]. The
+RFC skips frozen folios in the reader. Patch 1 moves the memcg_data
+copy in the split instead. Patch 2 orders the same loads in
+page_owner and needs patch 1.
+
+Charged large kmalloc pages are frozen, so the RFC would report them
+as uncharged. My review of the RFC [2] got no reply. Tested on x86_64
+with KASAN, see patch 1.
+
+
+This patch (of 2):
+
+__split_folio_to_order() copies memcg_data to a new folio after
+clear_compound_head(). Until then, memcg_data of the first tail page
+holds the folio's _nr_pages. page_cgroup_ino() can see that page as a
+folio in the window and take _nr_pages for an objcg pointer. Reading
+/proc/kpagecgroup as root then oopses while folios are split to
+order 0.
+
+Copy memcg_data before the smp_wmb(), as before commit fa23a338de93
+("mm: separate folio_split_memcg_refs() from split_page_memcg()"). Add
+the paired smp_rmb() to page_cgroup_ino().
+
+Link: https://lore.kernel.org/20261104-kpagecgroup-split-v1-0-f70e947fec85@samsung.com
+Link: https://patch.msgid.link/20261104-kpagecgroup-split-v1-1-f70e947fec85@samsung.com
+Link: https://lore.kernel.org/all/20260907124001.1544655-1-escape@deepseek.com/ [1]
+Link: https://lore.kernel.org/all/20261028040418epcms2p7ac0f584cdfdc6a0ea9b7f20eadeada3d@epcms2p7/ [2]
+Fixes: fa23a338de93 ("mm: separate folio_split_memcg_refs() from split_page_memcg()")
+Signed-off-by: Daejun Park <daejun7.park@samsung.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Tao Yi <escape@deepseek.com>
+Closes: https://lore.kernel.org/all/20260907124001.1544655-1-escape@deepseek.com/
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Nico Pache <nico.pache@linux.dev>
+Cc: Ryan Roberts <ryan.roberts@arm.com>
+Cc: Dev Jain <dev.jain@arm.com>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Usama Arif <usama.arif@linux.dev>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Brendan Jackman <brendan.jackman@linux.dev>
+Cc: <stable@vger.kernel.org>
+
+ mm/huge_memory.c |   17 +++++++++++++----
+ mm/memcontrol.c  |    9 ++++++++-
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+---
+ mm/huge_memory.c | 17 +++++++++++++----
+ mm/memcontrol.c  |  9 ++++++++-
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 4fc888ddfb69..47c515788ef6 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -3858,7 +3858,19 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
+ 		if (folio_test_swapcache(folio))
+ 			new_folio->swap.val = folio->swap.val + i;
+ 
+-		/* Page flags must be visible before we make the page non-compound. */
++#ifdef CONFIG_MEMCG
++		/*
++		 * In the first tail page, memcg_data still holds
++		 * folio->_nr_pages. Lockless PFN walkers (page_cgroup_ino(),
++		 * page_owner) read memcg_data once the page is not a tail.
++		 */
++		new_folio->memcg_data = folio->memcg_data;
++#endif
++
++		/*
++		 * Page flags and memcg_data must be visible before we make the
++		 * page non-compound.
++		 */
+ 		smp_wmb();
+ 
+ 		/*
+@@ -3889,9 +3901,6 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
+ 			folio_set_young(new_folio);
+ 		if (folio_test_idle(folio))
+ 			folio_set_idle(new_folio);
+-#ifdef CONFIG_MEMCG
+-		new_folio->memcg_data = folio->memcg_data;
+-#endif
+ 
+ 		folio_xchg_last_cpupid(new_folio, folio_last_cpupid(folio));
+ 	}
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index df02308bb80a..a38dc7c59466 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -373,12 +373,19 @@ struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *fo
+  */
+ ino_t page_cgroup_ino(const struct page *page)
+ {
++	const struct folio *folio;
+ 	struct mem_cgroup *memcg;
+ 	unsigned long ino = 0;
+ 
+ 	rcu_read_lock();
+ 	/* page_folio() is racy here, but the entire function is racy anyway */
+-	memcg = folio_memcg_check(page_folio(page));
++	folio = page_folio(page);
++	/*
++	 * Order the memcg_data load after the compound_info load in
++	 * page_folio(). Pairs with smp_wmb() in __split_folio_to_order().
++	 */
++	smp_rmb();
++	memcg = folio_memcg_check(folio);
+ 
+ 	while (memcg && !css_is_online(&memcg->css))
+ 		memcg = parent_mem_cgroup(memcg);
+-- 
+2.47.3
+

@@ -1,0 +1,117 @@
+From: Chris Mason <mason@kernel.org>
+Date: Fri, 27 Nov 2026 19:45:41 +0000
+Subject: [PATCH] mm/madvise: don't declare OOM for MADV_WILLNEED swapin
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+MADV_WILLNEED on memory in swap can OOM kill a task when the memcg that
+the swap entries are charged to is at its limit.
+
+The hint is only a prefetch, so it has to give up on a page when memory
+is short. But swapin_walk_pmd_entry() and shmem_swapin_range() call
+read_swap_cache_async() with GFP_HIGHUSER_MOVABLE and with the gfp mask
+of the mapping, so the allocation and the memcg charge can both go as
+far as the OOM killer.
+
+The charge goes to the memcg of the swap entry, which need not be the
+caller's.
+
+The fix used here is to allocate with the gfp mask of readahead, and to
+flush the block plug when a page fails. madvise_do_behavior() plugs the
+whole walk, so the swap writes of reclaim can sit in that plug. Their
+folios stay under writeback, and with no retries the rest of the range
+can fail as well.
+
+The hint can now skip pages when memory is short, whether in a memcg at
+its limit or on the system as a whole, since neither the allocation nor
+the memcg charge is retried any longer.
+
+This applies in particular where reclaim has to write to swap to make
+room. Skipped pages stay in swap until a fault reads them.
+
+[ljs@kernel.org: commit message tweak]
+Link: https://patch.msgid.link/20261127-mlock-madvise-mprotect-ai-fixes-v1-2-e46b2b1eb435@kernel.org
+Fixes: 4c6355b25e8b ("mm: memcontrol: charge swapin pages on instantiation")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Pedro Falcato <pfalcato@suse.de>
+Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Jan Harkes <jaharkes@cs.cmu.edu>
+Cc: David Rheinsberg <david@readahead.eu>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Jann Horn <jannh@google.com>
+Cc: Alex Shi <alexs@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Rik van Riel <riel@redhat.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Michał Mirosław <mirq-linux@rere.qmqm.pl>
+Cc: Arnd Bergmann <arnd@arndb.de>
+Cc: Stephen Rothwell <sfr@canb.auug.org.au>
+Cc: Muhammad Usama Anjum <usama.anjum@arm.com>
+Cc: Andrei Vagin <avagin@gmail.com>
+
+ mm/madvise.c |   19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+---
+ mm/madvise.c | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 66600e82605c..227f1c759668 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -195,6 +195,8 @@ static int madvise_update_vma(vma_flags_t new_vma_flags,
+ static int swapin_walk_pmd_entry(pmd_t *pmd, unsigned long start,
+ 		unsigned long end, struct mm_walk *walk)
+ {
++	/* Only a prefetch, as in readahead_gfp_mask() */
++	const gfp_t gfp = GFP_HIGHUSER_MOVABLE | __GFP_NORETRY | __GFP_NOWARN;
+ 	struct vm_area_struct *vma = walk->private;
+ 	struct swap_io_ctx ctx = {};
+ 	pte_t *ptep = NULL;
+@@ -220,10 +222,13 @@ static int swapin_walk_pmd_entry(pmd_t *pmd, unsigned long start,
+ 		pte_unmap_unlock(ptep, ptl);
+ 		ptep = NULL;
+ 
+-		folio = read_swap_cache_async(&ctx, entry, GFP_HIGHUSER_MOVABLE,
+-					vma, addr);
+-		if (folio)
++		folio = read_swap_cache_async(&ctx, entry, gfp, vma, addr);
++		if (folio) {
+ 			folio_put(folio);
++		} else {
++			/* Reclaim queues its swap writes in our plug */
++			blk_flush_plug(current->plug, false);
++		}
+ 	}
+ 
+ 	if (ptep)
+@@ -266,9 +271,13 @@ static void shmem_swapin_range(struct vm_area_struct *vma,
+ 		rcu_read_unlock();
+ 
+ 		folio = read_swap_cache_async(&ctx, entry,
+-				mapping_gfp_mask(mapping), vma, addr);
+-		if (folio)
++				readahead_gfp_mask(mapping), vma, addr);
++		if (folio) {
+ 			folio_put(folio);
++		} else {
++			/* Reclaim queues its swap writes in our plug */
++			blk_flush_plug(current->plug, false);
++		}
+ 
+ 		rcu_read_lock();
+ 	}
+-- 
+2.47.3
+

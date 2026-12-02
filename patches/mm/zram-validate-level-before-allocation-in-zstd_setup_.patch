@@ -1,0 +1,86 @@
+From: Sergey Senozhatsky <senozhatsky@chromium.org>
+Date: Tue, 1 Dec 2026 18:06:35 +0900
+Subject: [PATCH] zram: validate level before allocation in zstd_setup_params()
+
+zstd_setup_params() currently allocates ->drv_data before checking
+params->level.  Validate params->level before allocating zstd_params and
+compute zstd_get_cparams() only when a dictionary is present, so that we
+can drop the error label.
+
+Link: https://patch.msgid.link/20261201090703.1040645-3-senozhatsky@chromium.org
+Signed-off-by: Sergey Senozhatsky <senozhatsky@chromium.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Minchan Kim <minchan@kernel.org>
+Cc: Richard Chang <richardycc@google.com>
+
+ drivers/block/zram/backend_zstd.c |   24 ++++++++++--------------
+ 1 file changed, 10 insertions(+), 14 deletions(-)
+---
+ drivers/block/zram/backend_zstd.c | 24 ++++++++++--------------
+ 1 file changed, 10 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/block/zram/backend_zstd.c b/drivers/block/zram/backend_zstd.c
+index d55615f34300..824174815ddf 100644
+--- a/drivers/block/zram/backend_zstd.c
++++ b/drivers/block/zram/backend_zstd.c
+@@ -60,47 +60,43 @@ static int zstd_setup_params(struct zcomp_params *params)
+ 	zstd_compression_parameters prm;
+ 	struct zstd_params *zp;
+ 
+-	zp = kzalloc_obj(*zp);
+-	if (!zp)
+-		return -ENOMEM;
+-
+-	params->drv_data = zp;
+ 	if (params->level == ZCOMP_PARAM_NOT_SET) {
+ 		params->level = zstd_default_clevel();
+ 	} else if (params->level < zstd_min_clevel() ||
+ 		   params->level > zstd_max_clevel()) {
+ 		pr_err("invalid compression level %d\n", params->level);
+-		goto error;
++		return -EINVAL;
+ 	}
+ 
++	zp = kzalloc_obj(*zp);
++	if (!zp)
++		return -ENOMEM;
++
++	params->drv_data = zp;
+ 	zp->cprm = zstd_get_params(params->level, PAGE_SIZE);
+ 
+ 	zp->custom_mem.customAlloc = zstd_custom_alloc;
+ 	zp->custom_mem.customFree = zstd_custom_free;
+ 
+-	prm = zstd_get_cparams(params->level, PAGE_SIZE,
+-			       params->dict_sz);
+-
+ 	if (!params->dict || !params->dict_sz)
+ 		return 0;
+ 
++	prm = zstd_get_cparams(params->level, PAGE_SIZE,
++			       params->dict_sz);
+ 	zp->cdict = zstd_create_cdict_byreference(params->dict,
+ 						  params->dict_sz,
+ 						  prm,
+ 						  zp->custom_mem);
+ 	if (!zp->cdict)
+-		goto error;
++		return -EINVAL;
+ 
+ 	zp->ddict = zstd_create_ddict_byreference(params->dict,
+ 						  params->dict_sz,
+ 						  zp->custom_mem);
+ 	if (!zp->ddict)
+-		goto error;
++		return -EINVAL;
+ 
+ 	return 0;
+-
+-error:
+-	return -EINVAL;
+ }
+ 
+ static void zstd_destroy_cctx(struct zcomp_ctx *ctx)
+-- 
+2.47.3
+

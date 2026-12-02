@@ -1,0 +1,254 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Tue, 1 Dec 2026 17:58:37 +0800
+Subject: [PATCH] mm/hugetlb_vmemmap: drop the redundant hstate argument
+
+The single-folio optimize path and the single- and multi-folio restore
+paths derive the vmemmap range, order, and NUMA node directly from each
+folio. Their hstate argument is therefore no longer used.
+
+Remove it from those paths and their internal helpers. Update the
+callers accordingly.
+
+Keep the hstate argument in the bulk optimize path so an ineligible
+hstate can be rejected before iterating and pteifying the folio list.
+
+No functional change intended.
+
+Link: https://patch.msgid.link/20261201095840.3034368-4-songmuchun@bytedance.com
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Lance Yang <lance.yang@linux.dev>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: nobody <nobody@kernel.org>
+
+ mm/hugetlb.c         |   12 ++++++------
+ mm/hugetlb_vmemmap.c |   28 +++++++++++-----------------
+ mm/hugetlb_vmemmap.h |   18 ++++++++----------
+ 3 files changed, 25 insertions(+), 33 deletions(-)
+---
+ mm/hugetlb.c         | 12 ++++++------
+ mm/hugetlb_vmemmap.c | 28 +++++++++++-----------------
+ mm/hugetlb_vmemmap.h | 18 ++++++++----------
+ 3 files changed, 25 insertions(+), 33 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index ed17c1d6e54c..0d2d4b3c9a7b 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -1521,7 +1521,7 @@ static void __update_and_free_hugetlb_folio(struct hstate *h,
+ 	 * is no longer identified as a hugetlb page.  hugetlb_vmemmap_restore_folio
+ 	 * can only be passed hugetlb pages and will BUG otherwise.
+ 	 */
+-	if (clear_flag && hugetlb_vmemmap_restore_folio(h, folio)) {
++	if (clear_flag && hugetlb_vmemmap_restore_folio(folio)) {
+ 		spin_lock_irq(&hugetlb_lock);
+ 		/*
+ 		 * If we cannot allocate vmemmap pages, just refuse to free the
+@@ -1673,7 +1673,7 @@ static void bulk_vmemmap_restore_error(struct hstate *h,
+ 			 * be freed without restoring vmemmap.
+ 			 */
+ 			if (folio_test_hugetlb(folio)) {
+-				if (hugetlb_vmemmap_restore_folio(h, folio)) {
++				if (hugetlb_vmemmap_restore_folio(folio)) {
+ 					spin_lock_irq(&hugetlb_lock);
+ 					add_hugetlb_folio(h, folio, true);
+ 					spin_unlock_irq(&hugetlb_lock);
+@@ -1703,7 +1703,7 @@ static void update_and_free_pages_bulk(struct hstate *h,
+ 	 * in an effort to make forward progress.
+ 	 */
+ retry:
+-	ret = hugetlb_vmemmap_restore_folios(h, folio_list, &non_hvo_folios);
++	ret = hugetlb_vmemmap_restore_folios(folio_list, &non_hvo_folios);
+ 	if (ret < 0) {
+ 		bulk_vmemmap_restore_error(h, folio_list, &non_hvo_folios);
+ 		goto retry;
+@@ -1966,7 +1966,7 @@ static struct folio *alloc_fresh_hugetlb_folio(struct hstate *h,
+ 
+ 	folio = only_alloc_fresh_hugetlb_folio(h, gfp_mask, nid, nmask, NULL);
+ 	if (folio)
+-		hugetlb_vmemmap_optimize_folio(h, folio);
++		hugetlb_vmemmap_optimize_folio(folio);
+ 	return folio;
+ }
+ 
+@@ -2135,7 +2135,7 @@ int dissolve_free_hugetlb_folio(struct folio *folio)
+ 		 * non-vmemmap optimized hugetlb folios.
+ 		 */
+ 		if (folio_test_hugetlb(folio)) {
+-			rc = hugetlb_vmemmap_restore_folio(h, folio);
++			rc = hugetlb_vmemmap_restore_folio(folio);
+ 			if (rc) {
+ 				spin_lock_irq(&hugetlb_lock);
+ 				add_hugetlb_folio(h, folio, adjust_surplus);
+@@ -4020,7 +4020,7 @@ static long demote_free_hugetlb_folios(struct hstate *src, struct hstate *dst,
+ 	LIST_HEAD(dst_list);
+ 	LIST_HEAD(ret_list);
+ 
+-	rc = hugetlb_vmemmap_restore_folios(src, src_list, &ret_list);
++	rc = hugetlb_vmemmap_restore_folios(src_list, &ret_list);
+ 	list_splice_init(&ret_list, src_list);
+ 
+ 	/*
+diff --git a/mm/hugetlb_vmemmap.c b/mm/hugetlb_vmemmap.c
+index 71aa340cce55..4ed2db189f59 100644
+--- a/mm/hugetlb_vmemmap.c
++++ b/mm/hugetlb_vmemmap.c
+@@ -414,8 +414,7 @@ static int __init hugetlb_vmemmap_optimize_param(char *buf)
+ }
+ early_param("hugetlb_free_vmemmap", hugetlb_vmemmap_optimize_param);
+ 
+-static int __hugetlb_vmemmap_restore_folio(const struct hstate *h,
+-					   struct folio *folio, unsigned long flags)
++static int __hugetlb_vmemmap_restore_folio(struct folio *folio, unsigned long flags)
+ {
+ 	int ret;
+ 
+@@ -436,20 +435,18 @@ static int __hugetlb_vmemmap_restore_folio(const struct hstate *h,
+  * hugetlb_vmemmap_restore_folio - restore previously optimized (by
+  *				hugetlb_vmemmap_optimize_folio()) vmemmap pages which
+  *				will be reallocated and remapped.
+- * @h:		struct hstate.
+  * @folio:     the folio whose vmemmap pages will be restored.
+  *
+  * Return: %0 if @folio's vmemmap pages have been reallocated and remapped,
+  * negative error code otherwise.
+  */
+-int hugetlb_vmemmap_restore_folio(const struct hstate *h, struct folio *folio)
++int hugetlb_vmemmap_restore_folio(struct folio *folio)
+ {
+-	return __hugetlb_vmemmap_restore_folio(h, folio, 0);
++	return __hugetlb_vmemmap_restore_folio(folio, 0);
+ }
+ 
+ /**
+  * hugetlb_vmemmap_restore_folios - restore vmemmap for every folio on the list.
+- * @h:			hstate.
+  * @folio_list:		list of folios.
+  * @non_hvo_folios:	Output list of folios for which vmemmap exists.
+  *
+@@ -460,9 +457,8 @@ int hugetlb_vmemmap_restore_folio(const struct hstate *h, struct folio *folio)
+  *		encountered. The folio that experienced the error and all
+  *		non-processed folios will remain on folio_list.
+  */
+-long hugetlb_vmemmap_restore_folios(const struct hstate *h,
+-					struct list_head *folio_list,
+-					struct list_head *non_hvo_folios)
++long hugetlb_vmemmap_restore_folios(struct list_head *folio_list,
++				    struct list_head *non_hvo_folios)
+ {
+ 	struct folio *folio, *t_folio;
+ 	long restored = 0;
+@@ -471,7 +467,7 @@ long hugetlb_vmemmap_restore_folios(const struct hstate *h,
+ 
+ 	list_for_each_entry_safe(folio, t_folio, folio_list, lru) {
+ 		if (folio_test_hugetlb_vmemmap_optimized(folio)) {
+-			ret = __hugetlb_vmemmap_restore_folio(h, folio, flags);
++			ret = __hugetlb_vmemmap_restore_folio(folio, flags);
+ 			if (ret)
+ 				break;
+ 			restored++;
+@@ -488,8 +484,7 @@ long hugetlb_vmemmap_restore_folios(const struct hstate *h,
+ 	return ret;
+ }
+ 
+-static int __hugetlb_vmemmap_optimize_folio(const struct hstate *h,
+-					    struct folio *folio,
++static int __hugetlb_vmemmap_optimize_folio(struct folio *folio,
+ 					    struct list_head *vmemmap_pages,
+ 					    unsigned long flags)
+ {
+@@ -518,7 +513,6 @@ static int __hugetlb_vmemmap_optimize_folio(const struct hstate *h,
+ 
+ /**
+  * hugetlb_vmemmap_optimize_folio - optimize @folio's vmemmap pages.
+- * @h:		struct hstate.
+  * @folio:     the folio whose vmemmap pages will be optimized.
+  *
+  * This function only tries to optimize @folio's vmemmap pages and does not
+@@ -526,7 +520,7 @@ static int __hugetlb_vmemmap_optimize_folio(const struct hstate *h,
+  * can use folio_test_hugetlb_vmemmap_optimized(@folio) to detect if @folio's
+  * vmemmap pages have been optimized.
+  */
+-void hugetlb_vmemmap_optimize_folio(const struct hstate *h, struct folio *folio)
++void hugetlb_vmemmap_optimize_folio(struct folio *folio)
+ {
+ 	LIST_HEAD(vmemmap_pages);
+ 
+@@ -534,7 +528,7 @@ void hugetlb_vmemmap_optimize_folio(const struct hstate *h, struct folio *folio)
+ 		return;
+ 
+ 	guard(rwsem_read)(&vmemmap_remap_rwsem);
+-	__hugetlb_vmemmap_optimize_folio(h, folio, &vmemmap_pages, 0);
++	__hugetlb_vmemmap_optimize_folio(folio, &vmemmap_pages, 0);
+ 	free_vmemmap_page_list(&vmemmap_pages);
+ }
+ 
+@@ -573,7 +567,7 @@ void hugetlb_vmemmap_optimize_folios(struct hstate *h, struct list_head *folio_l
+ 	list_for_each_entry(folio, folio_list, lru) {
+ 		int ret;
+ 
+-		ret = __hugetlb_vmemmap_optimize_folio(h, folio, &vmemmap_pages, flags);
++		ret = __hugetlb_vmemmap_optimize_folio(folio, &vmemmap_pages, flags);
+ 
+ 		/*
+ 		 * Pages to be freed may have been accumulated.  If we
+@@ -587,7 +581,7 @@ void hugetlb_vmemmap_optimize_folios(struct hstate *h, struct list_head *folio_l
+ 			flush_tlb_all();
+ 			free_vmemmap_page_list(&vmemmap_pages);
+ 			INIT_LIST_HEAD(&vmemmap_pages);
+-			__hugetlb_vmemmap_optimize_folio(h, folio, &vmemmap_pages, flags);
++			__hugetlb_vmemmap_optimize_folio(folio, &vmemmap_pages, flags);
+ 		}
+ 	}
+ 
+diff --git a/mm/hugetlb_vmemmap.h b/mm/hugetlb_vmemmap.h
+index b7781baa2ce0..c75faf3e5510 100644
+--- a/mm/hugetlb_vmemmap.h
++++ b/mm/hugetlb_vmemmap.h
+@@ -15,11 +15,10 @@
+ #ifdef CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP
+ extern struct rw_semaphore vmemmap_remap_rwsem;
+ 
+-int hugetlb_vmemmap_restore_folio(const struct hstate *h, struct folio *folio);
+-long hugetlb_vmemmap_restore_folios(const struct hstate *h,
+-					struct list_head *folio_list,
+-					struct list_head *non_hvo_folios);
+-void hugetlb_vmemmap_optimize_folio(const struct hstate *h, struct folio *folio);
++int hugetlb_vmemmap_restore_folio(struct folio *folio);
++long hugetlb_vmemmap_restore_folios(struct list_head *folio_list,
++				    struct list_head *non_hvo_folios);
++void hugetlb_vmemmap_optimize_folio(struct folio *folio);
+ void hugetlb_vmemmap_optimize_folios(struct hstate *h, struct list_head *folio_list);
+ void hugetlb_vmemmap_optimize_bootmem_page(unsigned long pfn, unsigned int order);
+ 
+@@ -34,20 +33,19 @@ static inline void hugetlb_vmemmap_write_unlock(void)
+ }
+ 
+ #else
+-static inline int hugetlb_vmemmap_restore_folio(const struct hstate *h, struct folio *folio)
++static inline int hugetlb_vmemmap_restore_folio(struct folio *folio)
+ {
+ 	return 0;
+ }
+ 
+-static inline long hugetlb_vmemmap_restore_folios(const struct hstate *h,
+-					struct list_head *folio_list,
+-					struct list_head *non_hvo_folios)
++static inline long hugetlb_vmemmap_restore_folios(struct list_head *folio_list,
++						  struct list_head *non_hvo_folios)
+ {
+ 	list_splice_init(folio_list, non_hvo_folios);
+ 	return 0;
+ }
+ 
+-static inline void hugetlb_vmemmap_optimize_folio(const struct hstate *h, struct folio *folio)
++static inline void hugetlb_vmemmap_optimize_folio(struct folio *folio)
+ {
+ }
+ 
+-- 
+2.47.3
+

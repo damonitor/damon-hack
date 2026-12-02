@@ -1,0 +1,88 @@
+From: Chris Mason <mason@kernel.org>
+Date: Fri, 27 Nov 2026 19:45:42 +0000
+Subject: [PATCH] mm/mprotect: fix unpaired notifier start at address 0
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A protection change on a VMA that starts at address 0 can leave an MMU
+notifier invalidation open forever.
+
+Waiters for its end, such as kvm_swap_active_memslots() and
+mmu_interval_read_begin(), then sleep uninterruptibly and never wake up.
+
+Fix by using a boolean value to track this instead of the start address of
+the range.
+
+[ljs@kernel.org: commit msg tweak]
+Link: https://patch.msgid.link/20261127-mlock-madvise-mprotect-ai-fixes-v1-3-e46b2b1eb435@kernel.org
+Fixes: a5338093bfb4 ("mm: move mmu notifier call from change_protection to change_pmd_range")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Pedro Falcato <pfalcato@suse.de>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Jan Harkes <jaharkes@cs.cmu.edu>
+Cc: David Rheinsberg <david@readahead.eu>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Jann Horn <jannh@google.com>
+Cc: Alex Shi <alexs@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Rik van Riel <riel@redhat.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Michał Mirosław <mirq-linux@rere.qmqm.pl>
+Cc: Arnd Bergmann <arnd@arndb.de>
+Cc: Stephen Rothwell <sfr@canb.auug.org.au>
+Cc: Muhammad Usama Anjum <usama.anjum@arm.com>
+Cc: Andrei Vagin <avagin@gmail.com>
+
+ mm/mprotect.c |    8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+---
+ mm/mprotect.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+index ef4e7188e24d..8c7263275079 100644
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -553,8 +553,7 @@ static inline long change_pud_range(struct mmu_gather *tlb,
+ 	pud_t *pudp, pud;
+ 	unsigned long next;
+ 	long pages = 0, ret;
+-
+-	range.start = 0;
++	bool notified = false;
+ 
+ 	pudp = pud_offset(p4d, addr);
+ 	do {
+@@ -570,7 +569,8 @@ static inline long change_pud_range(struct mmu_gather *tlb,
+ 		if (pud_none(pud))
+ 			continue;
+ 
+-		if (!range.start) {
++		if (!notified) {
++			notified = true;
+ 			mmu_notifier_range_init(&range,
+ 						MMU_NOTIFY_PROTECTION_VMA, 0,
+ 						vma->vm_mm, addr, end);
+@@ -598,7 +598,7 @@ static inline long change_pud_range(struct mmu_gather *tlb,
+ 					  cp_flags);
+ 	} while (pudp++, addr = next, addr != end);
+ 
+-	if (range.start)
++	if (notified)
+ 		mmu_notifier_invalidate_range_end(&range);
+ 
+ 	return pages;
+-- 
+2.47.3
+
