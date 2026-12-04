@@ -29,6 +29,8 @@ Copy memcg_data before the smp_wmb(), as before commit fa23a338de93
 ("mm: separate folio_split_memcg_refs() from split_page_memcg()"). Add
 the paired smp_rmb() to page_cgroup_ino().
 
+[akpm@linux-foundation.org: update comment, per Zi]
+  Link: https://lore.kernel.org/r/DMMKKOIGA9UJ.353PCUUMFLCCJ@nvidia.com
 Link: https://lore.kernel.org/20261104-kpagecgroup-split-v1-0-f70e947fec85@samsung.com
 Link: https://patch.msgid.link/20261104-kpagecgroup-split-v1-1-f70e947fec85@samsung.com
 Link: https://lore.kernel.org/all/20260907124001.1544655-1-escape@deepseek.com/ [1]
@@ -60,28 +62,29 @@ Cc: Suren Baghdasaryan <surenb@google.com>
 Cc: Brendan Jackman <brendan.jackman@linux.dev>
 Cc: <stable@vger.kernel.org>
 
- mm/huge_memory.c |   17 +++++++++++++----
+ mm/huge_memory.c |   18 ++++++++++++++----
  mm/memcontrol.c  |    9 ++++++++-
- 2 files changed, 21 insertions(+), 5 deletions(-)
+ 2 files changed, 22 insertions(+), 5 deletions(-)
 ---
- mm/huge_memory.c | 17 +++++++++++++----
+ mm/huge_memory.c | 18 ++++++++++++++----
  mm/memcontrol.c  |  9 ++++++++-
- 2 files changed, 21 insertions(+), 5 deletions(-)
+ 2 files changed, 22 insertions(+), 5 deletions(-)
 
 diff --git a/mm/huge_memory.c b/mm/huge_memory.c
-index 4fc888ddfb69..47c515788ef6 100644
+index 4fc888ddfb69..129e37e2db3e 100644
 --- a/mm/huge_memory.c
 +++ b/mm/huge_memory.c
-@@ -3858,7 +3858,19 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
+@@ -3858,7 +3858,20 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
  		if (folio_test_swapcache(folio))
  			new_folio->swap.val = folio->swap.val + i;
  
 -		/* Page flags must be visible before we make the page non-compound. */
 +#ifdef CONFIG_MEMCG
 +		/*
-+		 * In the first tail page, memcg_data still holds
-+		 * folio->_nr_pages. Lockless PFN walkers (page_cgroup_ino(),
-+		 * page_owner) read memcg_data once the page is not a tail.
++		 * clear_compound_head() makes new_folio visible as a folio to
++		 * lockless, reference-free PFN walkers. In the first tail page,
++		 * memcg_data overlays folio->_nr_pages. Set it before clearing
++		 * compound_head so readers cannot mistake _nr_pages for an objcg.
 +		 */
 +		new_folio->memcg_data = folio->memcg_data;
 +#endif
@@ -93,7 +96,7 @@ index 4fc888ddfb69..47c515788ef6 100644
  		smp_wmb();
  
  		/*
-@@ -3889,9 +3901,6 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
+@@ -3889,9 +3902,6 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
  			folio_set_young(new_folio);
  		if (folio_test_idle(folio))
  			folio_set_idle(new_folio);
@@ -104,10 +107,10 @@ index 4fc888ddfb69..47c515788ef6 100644
  		folio_xchg_last_cpupid(new_folio, folio_last_cpupid(folio));
  	}
 diff --git a/mm/memcontrol.c b/mm/memcontrol.c
-index df02308bb80a..a38dc7c59466 100644
+index 8f9666f6e145..aeae33d32ae5 100644
 --- a/mm/memcontrol.c
 +++ b/mm/memcontrol.c
-@@ -373,12 +373,19 @@ struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *fo
+@@ -375,12 +375,19 @@ struct cgroup_subsys_state *get_mem_cgroup_css_from_folio(const struct folio *fo
   */
  ino_t page_cgroup_ino(const struct page *page)
  {

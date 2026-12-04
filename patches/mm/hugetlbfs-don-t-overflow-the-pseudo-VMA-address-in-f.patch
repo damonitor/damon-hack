@@ -1,0 +1,132 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 3 Dec 2026 12:37:40 +0100
+Subject: [PATCH] hugetlbfs: don't overflow the pseudo VMA address in
+ fallocate()
+
+hugetlbfs_fallocate() allocates folios through a pseudo VMA that starts
+at address 0 and file offset 0. It passes the file offset of the folio
+as the address. The reservation code then derives the reserve map index
+of the folio from that address. Confusing.
+
+However, on 32-bit, that address overflows for file offsets at or above
+4 GiB, while we still add the folio to the page cache at the real index.
+
+Consequently, fallocate() of a single hugetlb folio at offset 4 GiB
+consumes or restores the reservation at index 0, messing up the reservation
+accounting on truncation and eviction.
+
+Let's fix it by setting the file offset of the folio in the pseudo VMA
+instead, and passing address 0.
+
+This has low urgency, as it only affects 32-bit kernels with hugetlb.
+No need to CC stable.
+
+Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-17-9bbeabb555d2@kernel.org
+Fixes: 70c3547e36f5 ("hugetlbfs: add hugetlbfs_fallocate()")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+
+ fs/hugetlbfs/inode.c |    9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+---
+ fs/hugetlbfs/inode.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+index 4290e88f23c5..81c5a3efdc4d 100644
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -727,7 +727,6 @@ static long hugetlbfs_fallocate(struct file *file, int mode, loff_t offset,
+ 	struct hstate *h = hstate_inode(inode);
+ 	struct vm_area_struct pseudo_vma;
+ 	struct mm_struct *mm = current->mm;
+-	loff_t hpage_size = huge_page_size(h);
+ 	unsigned long hpage_shift = huge_page_shift(h);
+ 	pgoff_t start, index, end;
+ 	int error;
+@@ -774,10 +773,11 @@ static long hugetlbfs_fallocate(struct file *file, int mode, loff_t offset,
+ 	for (index = start; index < end; index++) {
+ 		/*
+ 		 * This is supposed to be the vaddr where the page is being
+-		 * faulted in, but we have no vaddr here.
++		 * faulted in, but we have no vaddr here. Let the pseudo VMA
++		 * map the folio at address 0 to avoid overflows.
+ 		 */
++		const unsigned long addr = 0;
+ 		struct folio *folio;
+-		unsigned long addr;
+ 
+ 		cond_resched();
+ 
+@@ -790,8 +790,7 @@ static long hugetlbfs_fallocate(struct file *file, int mode, loff_t offset,
+ 			break;
+ 		}
+ 
+-		/* addr is the offset within the file (zero based) */
+-		addr = index * hpage_size;
++		pseudo_vma.vm_pgoff = index << huge_page_order(h);
+ 
+ 		/* mutex taken here, fault path and hole punch */
+ 		hash = hugetlb_fault_mutex_hash(mapping, index);
+-- 
+2.47.3
+

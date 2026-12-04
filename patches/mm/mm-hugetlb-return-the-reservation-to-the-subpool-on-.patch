@@ -1,0 +1,179 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 3 Dec 2026 12:37:27 +0100
+Subject: [PATCH] mm/hugetlb: return the reservation to the subpool on error
+
+When we fault in a folio in a shared hugetlb mapping at an index that is
+not reserved yet on a min_size= mount, alloc_hugetlb_folio() can take the
+reservation from the subpool minimum, and we perform the reservation for
+the folio's index in the reserve map.
+
+If something goes wrong before adding the folio to the page cache,
+restore_reserve_on_error() is supposed to undo the reservation in the
+reserve map, and free_huge_folio() is supposed to return the reservation
+to the subpool, like we do for CoW mappings already.
+
+However, as the folio consumed a global reservation, it has
+HPG_restore_reserve set. So restore_reserve_on_error() keeps the
+reservation in the reserve map, and free_huge_folio() restores the global
+reservation instead of returning it to the subpool.
+
+Consequently, the reservation from the subpool minimum is stuck at that
+index until truncation. As vma_commit_reservation() does not charge the
+hugetlb cgroup reservation, a later fault at that index will consume it
+without a cgroup charge.
+
+Reproduced with a failing UFFDIO_COPY on a min_size= mount, followed by
+a fault at the same index, inside a hugetlb cgroup:
+
+	hugetlb.2MB.rsvd.current: 0 instead of 2097152
+
+Let's fix it by clearing HPG_restore_reserve in shared mappings as well.
+On success, adding the folio to the page cache clears the flag.
+
+Note that we have to clear the flag before vma_commit_reservation()
+now, such that the race handling can set it again when we raced with
+another reservation.
+
+This has low urgency, as it only affects the subpool minimum and the
+hugetlb cgroup reservation accounting on min_size= mounts.
+
+Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-4-9bbeabb555d2@kernel.org
+Fixes: 1c5ecae3a93f ("hugetlbfs: add minimum size accounting to subpools")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: <stable@vger.kernel.org>
+
+ Documentation/mm/hugetlbfs_reserv.rst |    4 ++--
+ mm/hugetlb.c                          |   24 +++++++++++++++---------
+ 2 files changed, 17 insertions(+), 11 deletions(-)
+---
+ Documentation/mm/hugetlbfs_reserv.rst |  4 ++--
+ mm/hugetlb.c                          | 24 +++++++++++++++---------
+ 2 files changed, 17 insertions(+), 11 deletions(-)
+
+diff --git a/Documentation/mm/hugetlbfs_reserv.rst b/Documentation/mm/hugetlbfs_reserv.rst
+index 4711029bd067..7c13f79603ee 100644
+--- a/Documentation/mm/hugetlbfs_reserv.rst
++++ b/Documentation/mm/hugetlbfs_reserv.rst
+@@ -257,8 +257,8 @@ compensate.  See the section
+ :ref:`Reservation Map Helper Routines <resv_map_helpers>` for more
+ information on these routines.
+ 
+-For CoW mappings, alloc_hugetlb_folio() calls
+-folio_clear_hugetlb_restore_reserve() if the reservation came from the subpool.
++alloc_hugetlb_folio() calls folio_clear_hugetlb_restore_reserve() if the
++reservation came from the subpool.
+ This makes free_huge_folio() return the reservation to the subpool on error.
+ 
+ 
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 467e7962fdb6..cdd4dee9b2e6 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -2724,7 +2724,9 @@ static long vma_del_reservation(struct hstate *h,
+  * In case 2, simply undo reserve map modifications done by alloc_hugetlb_folio.
+  *
+  * For CoW mappings, allocations using a subpool reservation leave the
+- * flag clear and the reserve map unchanged.  free_huge_folio returns the
++ * flag clear and the reserve map unchanged.  The same applies to shared
++ * mappings, except that case 2 removes the reservation from the reserve map,
++ * unless updating the reserve map fails.  free_huge_folio returns the
+  * reservation to the subpool.
+  */
+ void restore_reserve_on_error(struct hstate *h, struct vm_area_struct *vma,
+@@ -3202,6 +3204,18 @@ static struct folio *__alloc_hugetlb_folio(struct vm_area_struct *vma,
+ 
+ 	hugetlb_set_folio_subpool(folio, spool);
+ 
++	/*
++	 * On error, let folio freeing code return the reservation to the
++	 * subpool, unless we consumed a reservation from the reserve map.
++	 *
++	 * In private mappings, the reserve map might not exist or already
++	 * account for another folio at this index. In shared mappings,
++	 * restore_reserve_on_error() will remove the reservation we are about
++	 * to add to the reserve map, unless updating the reserve map fails.
++	 */
++	if (map_chg != MAP_CHG_REUSE)
++		folio_clear_hugetlb_restore_reserve(folio);
++
+ 	if (map_chg != MAP_CHG_ENFORCED) {
+ 		/* commit() is only needed if the map_chg is not enforced */
+ 		retval = vma_commit_reservation(h, vma, addr);
+@@ -3232,14 +3246,6 @@ static struct folio *__alloc_hugetlb_folio(struct vm_area_struct *vma,
+ 		}
+ 	}
+ 
+-	/*
+-	 * Return subpool reservations to the subpool on error. A CoW mapping
+-	 * might not have a reserve map, or it might already account for
+-	 * another folio at this index.
+-	 */
+-	if (map_chg != MAP_CHG_REUSE && vma_is_cow_mapping(vma))
+-		folio_clear_hugetlb_restore_reserve(folio);
+-
+ 	return folio;
+ 
+ out_subpool_put:
+-- 
+2.47.3
+

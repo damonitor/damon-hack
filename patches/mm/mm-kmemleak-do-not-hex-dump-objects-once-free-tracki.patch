@@ -1,0 +1,51 @@
+From: Catalin Marinas <catalin.marinas@arm.com>
+Date: Thu, 3 Dec 2026 15:25:13 +0000
+Subject: [PATCH] mm: kmemleak: do not hex dump objects once free tracking has
+ stopped
+
+If kmemleak is disabled after reporting leaks, the metadata is kept so
+that the report can still be read, but kmemleak_free_enabled is cleared.
+kmemleak_free() then no longer clears OBJECT_ALLOCATED, which the report
+checks under object->lock before hex dumping an object. Reading the
+report can therefore hex dump memory that has been freed, or unmapped in
+the case of vmalloc and percpu areas.
+
+Skip the hex dump once kmemleak_free_enabled is cleared. The callers
+hold scan_mutex, under which kmemleak_do_cleanup() clears the flag.
+
+Link: https://patch.msgid.link/20261203152515.2270778-3-catalin.marinas@arm.com
+Fixes: 74341703edca ("kmemleak: Report previously found leaks even after an error")
+Signed-off-by: Catalin Marinas <catalin.marinas@arm.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Weilin Tong <tongweilin@linux.alibaba.com>
+Cc: Breno Leitao <leitao@debian.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: <stable@vger.kernel.org>
+
+ mm/kmemleak.c |    7 +++++++
+ 1 file changed, 7 insertions(+)
+---
+ mm/kmemleak.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/mm/kmemleak.c b/mm/kmemleak.c
+index ef8ef2f77026..4aa8798aea6b 100644
+--- a/mm/kmemleak.c
++++ b/mm/kmemleak.c
+@@ -312,6 +312,13 @@ static void hex_dump_object(struct seq_file *seq,
+ 	if (WARN_ON_ONCE(object->flags & OBJECT_PHYS))
+ 		return;
+ 
++	/*
++	 * Frees are no longer tracked, so the object may have been freed or
++	 * unmapped. The callers hold scan_mutex, under which the flag is cleared.
++	 */
++	if (!kmemleak_free_enabled)
++		return;
++
+ 	if (object->flags & OBJECT_PERCPU)
+ 		ptr = (const u8 *)this_cpu_ptr((void __percpu *)object->pointer);
+ 
+-- 
+2.47.3
+

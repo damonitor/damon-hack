@@ -1,0 +1,140 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 3 Dec 2026 12:37:28 +0100
+Subject: [PATCH] mm/hugetlb: report reservations that we actually added from
+ hugetlb_reserve_pages()
+
+memfd_alloc_folio() uses hugetlb_reserve_pages() to reserve the index
+of the folio it is about to allocate. If allocating the folio or adding
+it to the page cache fails, it undoes that reservation, but only if
+hugetlb_reserve_pages() reported that it actually performed the
+reservation.
+
+If the index was already reserved, for example through an mmap() of the
+same file, memfd_alloc_folio() must not undo that reservation.
+
+However, if hugetlb_reserve_pages() races with another reservation for
+the same index, region_add_limited() can reserve fewer pages than
+region_chg() counted. hugetlb_reserve_pages() will then hand back the
+surplus charges, but still report the number of pages that region_chg()
+counted.
+
+Consequently, after racing with hugetlbfs_file_mmap() reserving the same
+index, memfd_alloc_folio() will undo the reservation of the mmap() caller
+on error, and a later fault at that index can fail with SIGBUS.
+
+Reproduced by artificially delaying hugetlb_reserve_pages() after
+region_chg() during IOMMU_IOAS_MAP_FILE of a hugetlb memfd, while another
+process mmap()s the memfd, and failing the page cache insertion with
+fault injection. Once all unreserved huge pages are in use, the mmap()
+caller gets SIGBUS on fault.
+
+Let's fix it by only reporting the reservations that we actually added.
+Other callers are not affected, as they only care about error vs.
+success, not the actual number of reserved pages.
+
+This has low urgency, as it requires an allocation failure after racing
+with an mmap() of the same file.
+
+Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-5-9bbeabb555d2@kernel.org
+Fixes: 717cf9357325 ("mm/memfd: reserve hugetlb folios before allocation")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/hugetlb.c |   11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+---
+ mm/hugetlb.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index cdd4dee9b2e6..49fc13bb1658 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -6882,9 +6882,9 @@ long hugetlb_change_protection(struct vm_area_struct *vma,
+ /*
+  * Update the reservation map for the range [from, to].
+  *
+- * Returns the number of entries that would be added to the reservation map
+- * associated with the range [from, to].  This number is greater or equal to
+- * zero. -EINVAL or -ENOMEM is returned in case of any errors.
++ * Returns the number of huge pages that we reserved in the range [from, to],
++ * or a negative error code.  On a later error, callers must only undo
++ * these reservations, not reservations that already existed in the range.
+  */
+ 
+ long hugetlb_reserve_pages(struct inode *inode,
+@@ -7027,6 +7027,11 @@ long hugetlb_reserve_pages(struct inode *inode,
+ 			rsv_adjust = hugepage_subpool_put_pages(spool,
+ 								chg - add);
+ 			hugetlb_acct_memory(h, -rsv_adjust);
++			/*
++			 * Only report the reservations that we added, such that
++			 * callers will not undo the racing reservations.
++			 */
++			chg = add;
+ 		} else if (h_cg) {
+ 			/*
+ 			 * The file_regions will hold their own reference to
+-- 
+2.47.3
+

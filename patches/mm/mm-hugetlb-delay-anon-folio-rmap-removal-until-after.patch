@@ -43,6 +43,10 @@ mapcount check.
 This is very likely not stable-worthy, as hugetlb is commonly not used
 for applications with different parent vs. child trust boundaries.
 
+[akpm@linux-foundation.org: use tlb_can_delay_rmap() when unmapping]
+  Link: https://lore.kernel.org/r/20261116-fixes_hugetlb-v2-15-4dd9e94ea9ac@kernel.org
+[akpm@linux-foundation.org: pass false to __tlb_remove_page_size()]
+ Link: https://lore.kernel.org/r/20261116-fixes_hugetlb-v2-15-4dd9e94ea9ac@kernel.org
 Link: https://patch.msgid.link/20261116-fixes_hugetlb-v2-15-4dd9e94ea9ac@kernel.org
 Fixes: 24669e58477e ("hugetlb: use mmu_gather instead of a temporary linked list for accumulating pages")
 Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
@@ -90,17 +94,19 @@ Cc: "Gregory Price (Meta)" <gourry@gourry.net>
 
  arch/s390/include/asm/tlb.h |    5 ++--
  include/asm-generic/tlb.h   |    5 ++--
+ mm/huge_memory.c            |    2 -
  mm/hugetlb.c                |   39 +++++++++++++++++++++++++++++-----
  mm/internal.h               |    9 +++++++
  mm/mmu_gather.c             |   16 ++++++++++---
- 5 files changed, 61 insertions(+), 13 deletions(-)
+ 6 files changed, 62 insertions(+), 14 deletions(-)
 ---
  arch/s390/include/asm/tlb.h |  5 +++--
  include/asm-generic/tlb.h   |  5 +++--
+ mm/huge_memory.c            |  2 +-
  mm/hugetlb.c                | 39 ++++++++++++++++++++++++++++++++-----
  mm/internal.h               |  9 +++++++++
  mm/mmu_gather.c             | 16 +++++++++++----
- 5 files changed, 61 insertions(+), 13 deletions(-)
+ 6 files changed, 62 insertions(+), 14 deletions(-)
 
 diff --git a/arch/s390/include/asm/tlb.h b/arch/s390/include/asm/tlb.h
 index 619fd41e710e..3408ee400d23 100644
@@ -149,8 +155,21 @@ index 0f3ac6f4e090..8adcb60f4b37 100644
  		tlb_flush_mmu(tlb);
  }
  
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index d065b26a94df..42afad6337fc 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -2543,7 +2543,7 @@ static void zap_huge_pmd_folio(struct mmu_gather *tlb, struct vm_area_struct *vm
+ 	/* Device private folios are pinned and don't need a TLB flush. */
+ 	if (is_device_private)
+ 		folio_put(folio);
+-	else if (__tlb_remove_page_size(tlb, &folio->page, HPAGE_PMD_SIZE))
++	else if (__tlb_remove_page_size(tlb, &folio->page, HPAGE_PMD_SIZE, false))
+ 		*force_flush = true;
+ 
+ 	if (delay_rmap) {
 diff --git a/mm/hugetlb.c b/mm/hugetlb.c
-index dacf8f71a31d..83abc4626052 100644
+index dacf8f71a31d..e0c6c2a66071 100644
 --- a/mm/hugetlb.c
 +++ b/mm/hugetlb.c
 @@ -5418,7 +5418,7 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
@@ -182,7 +201,7 @@ index dacf8f71a31d..83abc4626052 100644
 +		 * entries are gone, unless the mm has no users left.
 +		 */
 +		if (folio_test_anon(folio) && !tlb->fullmm) {
-+			delay_rmap = tlb_delay_rmap(tlb);
++			delay_rmap = tlb_can_delay_rmap();
 +			/*
 +			 * Without delay-rmap support, just flush before
 +			 * dropping the PTL. Except with MMU_GATHER_NO_GATHER

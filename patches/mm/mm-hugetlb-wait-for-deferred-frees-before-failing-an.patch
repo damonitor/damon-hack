@@ -1,0 +1,111 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 3 Dec 2026 12:37:33 +0100
+Subject: [PATCH] mm/hugetlb: wait for deferred frees before failing an
+ allocation
+
+With optimized vmemmap, we defer freeing surplus folios to a workqueue,
+which restores the vmemmap and frees the folio, or adds it back to the
+pool if restoring the vmemmap fails.
+
+However, until the worker has run, the memory is neither in the buddy nor
+in the pool.
+
+Consequently, a task that unmaps surplus folios and immediately faults
+in new ones can get SIGBUS.
+
+Reproduced by artificially delaying the worker, filling memory with
+surplus folios, unmapping one and touching a new one: the task gets
+SIGBUS.
+
+Let's fix it by waiting for deferred frees and retrying once if an
+allocation fails while frees are pending.
+
+This has low urgency, as it requires overcommitting surplus folios under
+memory pressure. No need to CC stable.
+
+Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-10-9bbeabb555d2@kernel.org
+Fixes: b65d4adbc0f0 ("mm: hugetlb: defer freeing of HugeTLB pages")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+
+ mm/hugetlb.c |    3 +++
+ 1 file changed, 3 insertions(+)
+---
+ mm/hugetlb.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 82e4a46bc586..33d8c7144ae2 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -3220,6 +3220,9 @@ static struct folio *__alloc_hugetlb_folio(struct vm_area_struct *vma,
+ 	};
+ 
+ 	folio = hugetlb_alloc_folio(h, &mpoli, memcg_mm, alloc_flags);
++	/* Wait for deferred freeing and retry once before giving up. */
++	if (IS_ERR(folio) && flush_work(&free_hpage_work))
++		folio = hugetlb_alloc_folio(h, &mpoli, memcg_mm, alloc_flags);
+ 
+ 	mpol_cond_put(mpol);
+ 
+-- 
+2.47.3
+

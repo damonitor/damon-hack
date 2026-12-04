@@ -1,0 +1,83 @@
+From: "Mike Rapoport (Microsoft)" <rppt@kernel.org>
+Date: Wed, 2 Dec 2026 13:39:09 +0200
+Subject: [PATCH] mm/cma: fix handling of free ranges that cross 4G for
+ multi-range areas
+
+Multi-range CMA areas are placed only above 4G.  cma_find_free_range()
+enforces this by skipping free ranges that start below 4G, including the
+ranges that cross 4G.
+
+On systems where RAM is contiguous across 4G, like QEMU arm64 virt
+machines with more than 3G of RAM, the largest free range of a node may
+cross 4G.  When hugetlb_cma falls back to a multi-range area, it cannot
+use any part of that range and the reservation fails if the remaining
+ranges are too small.
+
+Use the part of such ranges above 4G instead of skipping them.
+
+Comparing a phys_addr_t with SZ_4G causes warnings on 32-bit builds, so
+make cma_find_free_range() a stub that returns 0.
+
+Link: https://patch.msgid.link/20261202113910.1412130-1-rppt@kernel.org
+Fixes: c009da4258f9 ("mm, cma: support multiple contiguous ranges, if requested")
+Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/bug/linux-59c2cbb5-4dcf-49a5-90c2-72f5b734d510
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+
+ mm/cma.c |   17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+---
+ mm/cma.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/mm/cma.c b/mm/cma.c
+index 0c97aadcfea4..de35cfc02340 100644
+--- a/mm/cma.c
++++ b/mm/cma.c
+@@ -504,6 +504,7 @@ static int __init __cma_declare_contiguous_nid(phys_addr_t *basep,
+  * Find the largest free range above 4G that can hold a part of a multi-range
+  * CMA area.
+  */
++#ifdef CONFIG_PHYS_ADDR_T_64BIT
+ static phys_addr_t __init cma_find_free_range(phys_addr_t align,
+ 		phys_addr_t size_align, int nid, phys_addr_t *basep)
+ {
+@@ -511,13 +512,9 @@ static phys_addr_t __init cma_find_free_range(phys_addr_t align,
+ 	phys_addr_t max = 0;
+ 	u64 i;
+ 
+-	/* no point searching if the system can't address above 4G */
+-	if (!IS_ENABLED(CONFIG_PHYS_ADDR_T_64BIT))
+-		return 0;
+-
+ 	for_each_free_mem_range(i, nid, MEMBLOCK_NONE, &start, &end, NULL) {
+-		if (!upper_32_bits(start))
+-			continue;
++		if (start < SZ_4G)
++			start = SZ_4G;
+ 
+ 		start = ALIGN(start, align);
+ 		if (start >= end)
+@@ -532,6 +529,14 @@ static phys_addr_t __init cma_find_free_range(phys_addr_t align,
+ 
+ 	return max;
+ }
++#else
++/* no point searching if the system can't address above 4G */
++static inline phys_addr_t __init cma_find_free_range(phys_addr_t align,
++		phys_addr_t size_align, int nid, phys_addr_t *basep)
++{
++	return 0;
++}
++#endif /* CONFIG_PHYS_ADDR_T_64BIT */
+ 
+ static int __init cma_range_cmp(const void *a, const void *b)
+ {
+-- 
+2.47.3
+

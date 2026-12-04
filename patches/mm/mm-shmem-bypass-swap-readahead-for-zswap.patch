@@ -1,0 +1,72 @@
+From: Usama Arif <usama.arif@linux.dev>
+Date: Thu, 3 Dec 2026 10:02:53 -0800
+Subject: [PATCH] mm/shmem: bypass swap readahead for zswap
+
+Commit 7ed825f0f766 ("mm: bypass swap readahead for zswap") made
+do_swap_page() skip readahead for zswap entries, but shmem_swapin_folio()
+still only skips it for SWP_SYNCHRONOUS_IO devices.
+
+zswap decompresses in the faulting task, so readahead has no I/O to
+overlap and only slows the fault down.  And since zswap loads are
+exclusive, pages read ahead but never used stay uncompressed in memory
+until reclaim compresses them again.
+
+Use swap_entry_synchronous() in shmem_swapin_folio(), like do_swap_page().
+zswap entries then take the SWP_SYNCHRONOUS_IO path, which already uses
+order-0 folios once zswap has been enabled.  Entries on the backing device
+keep cluster readahead.
+
+On productions hosts that run VM workloads backed by shmem guest memory
+with memfds and swaps only to zswap, about a third of shmem readahead
+pages were never used.  In a QEMU guest with a 2 GB memfd in zswap and
+page-cluster=3, faulting in 10% of it left 36 MiB in the swap cache before
+this change and none after.  The memcg grew 24 MiB less and the faults
+took 12% less time.
+
+Link: https://patch.msgid.link/20261203180253.2129141-1-usama.arif@linux.dev
+Signed-off-by: Usama Arif <usama.arif@linux.dev>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Yosry Ahmed <yosry@kernel.org>
+Reviewed-by: Nhat Pham <nphamcs@gmail.com>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Chengming Zhou <chengming.zhou@linux.dev>
+Cc: Christopher Li <chrisl@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Youngjun Park <youngjun.park@lge.com>
+Cc: Alexandre Ghiti <alex@ghiti.fr>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: <rkeilty@meta.com>
+Cc: <atish.patra@linux.dev>
+Cc: <dgreid@meta.com>
+
+ mm/shmem.c |    4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+---
+ mm/shmem.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 344f7edf5e15..eba2a22af9a0 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2570,8 +2570,8 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 	/* Look it up and read it in.. */
+ 	folio = swap_cache_get_folio(swap);
+ 	if (!folio) {
+-		if (data_race(si->flags & SWP_SYNCHRONOUS_IO)) {
+-			/* Direct swapin skipping swap cache & readahead */
++		if (swap_entry_synchronous(si, swap)) {
++			/* Skip readahead: synchronous device or zswap */
+ 			folio = shmem_swap_alloc_folio(inode, vmf, index,
+ 						       swap, order, gfp);
+ 		} else {
+-- 
+2.47.3
+

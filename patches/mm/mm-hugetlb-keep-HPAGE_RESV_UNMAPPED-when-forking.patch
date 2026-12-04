@@ -1,0 +1,140 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 3 Dec 2026 12:37:29 +0100
+Subject: [PATCH] mm/hugetlb: keep HPAGE_RESV_UNMAPPED when forking
+
+If a COW fault of the owner of a MAP_PRIVATE hugetlb reservation fails to
+allocate a folio, the owner keeps the folio, and unmap_ref_private()
+unmaps it from all other private VMAs that map it.
+
+We mark these VMAs with HPAGE_RESV_UNMAPPED, such that future faults in
+them fail instead of looking like the data was lost.
+
+However, when a process whose VMA has HPAGE_RESV_UNMAPPED set forks,
+hugetlb_dup_vma_private() clears vm_private_data of the child's VMA,
+including HPAGE_RESV_UNMAPPED.
+
+Consequently, faults in the grandchild of the original process can map a
+page cache folio or a new zeroed folio without any signal, silently
+losing the data.
+
+Reproduced by forking a child after writing to a folio in a private
+mapping, exhausting the pool such that the COW fault of the owner fails,
+and letting the child fork a grandchild after freeing up the pool again:
+the child gets SIGBUS when accessing the folio, but the grandchild reads
+zeroes.
+
+Let's fix it by keeping HPAGE_RESV_UNMAPPED when clearing the private
+data of the child's VMA.
+
+This has low urgency, as it requires a failed COW fault due to an
+exhausted pool, followed by a fork(). No need to CC stable.
+
+Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-6-9bbeabb555d2@kernel.org
+Fixes: 04f2cbe35699 ("hugetlb: guarantee that COW faults for a process that called mmap(MAP_PRIVATE) on hugetlbfs will succeed")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+
+ mm/hugetlb.c |   11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+---
+ mm/hugetlb.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 49fc13bb1658..309fdc7704e7 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -1218,7 +1218,7 @@ void hugetlb_dup_vma_private(struct vm_area_struct *vma)
+ {
+ 	VM_WARN_ON_ONCE_VMA(!vma_is_hugetlb(vma), vma);
+ 	/*
+-	 * Clear vm_private_data
++	 * Clear vm_private_data, except for HPAGE_RESV_UNMAPPED
+ 	 * - For shared mappings this is a per-vma semaphore that may be
+ 	 *   allocated in a subsequent call to hugetlb_vm_op_open.
+ 	 *   Before clearing, make sure pointer is not associated with vma
+@@ -1227,7 +1227,10 @@ void hugetlb_dup_vma_private(struct vm_area_struct *vma)
+ 	 *   been called to allocate a new structure.
+ 	 * - For MAP_PRIVATE mappings, this is the reserve map which does
+ 	 *   not apply to children.  Faults generated by the children are
+-	 *   not guaranteed to succeed, even if read-only.
++	 *   not guaranteed to succeed, even if read-only.  But keep
++	 *   HPAGE_RESV_UNMAPPED: if the reservation owner unmapped folios
++	 *   from this VMA when its COW fault failed, faults in children must
++	 *   fail as well.
+ 	 */
+ 	if (vma->vm_flags & VM_MAYSHARE) {
+ 		struct hugetlb_vma_lock *vma_lock = vma->vm_private_data;
+@@ -1235,7 +1238,11 @@ void hugetlb_dup_vma_private(struct vm_area_struct *vma)
+ 		if (vma_lock && vma_lock->vma != vma)
+ 			vma->vm_private_data = NULL;
+ 	} else {
++		const bool unmapped = is_vma_resv_set(vma, HPAGE_RESV_UNMAPPED);
++
+ 		vma->vm_private_data = NULL;
++		if (unmapped)
++			set_vma_resv_flags(vma, HPAGE_RESV_UNMAPPED);
+ 	}
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,191 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 3 Dec 2026 12:37:45 +0100
+Subject: [PATCH] mm/hugetlb: serialize private faults with truncation
+
+When we fault in a folio in a MAP_PRIVATE hugetlb mapping at an index
+without a page cache folio, hugetlb_no_page() checks that the index is
+not beyond EOF, allocates a new anonymous folio and maps it. Truncation
+first updates i_size under the invalidate lock, and then unmaps the
+truncated range from all VMAs.
+
+For page cache folios, we recently started rechecking EOF under
+filemap_invalidate_lock_shared() to handle exactly that.
+
+However, nothing serializes the allocation of anonymous folios with
+truncation: if truncation unmaps the range after we checked EOF, but
+before we mapped the new folio, the folio stays mapped beyond EOF.
+
+Consequently, accessing the truncated range does not raise SIGBUS, and
+the process keeps the folio mapped until it unmaps it.
+
+Reproduced by artificially delaying hugetlb_no_page() before allocating
+the folio, while another thread truncates the file: the page beyond EOF
+stays mapped.
+
+Let's fix it by also rechecking EOF under the invalidate lock for
+anonymous folios, and holding it until we mapped the folio, such that
+truncation will unmap it.
+
+Like faults in shared mappings, faults in private mappings now briefly take
+the invalidate lock in read mode, and might have to wait for a concurrent
+truncation. Which seems to be the right thing to do.
+
+This has low urgency, as it requires racing a page fault in a private
+mapping with truncation. No need to CC stable.
+
+Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-22-9bbeabb555d2@kernel.org
+Fixes: fa27759af4a6 ("hugetlb: clean up code checking for fault/truncation races")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+
+ mm/hugetlb.c |   25 +++++++++++++++----------
+ mm/rmap.c    |    2 +-
+ 2 files changed, 16 insertions(+), 11 deletions(-)
+---
+ mm/hugetlb.c | 25 +++++++++++++++----------
+ mm/rmap.c    |  2 +-
+ 2 files changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index a8af025e60c4..713cf737751f 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -5977,6 +5977,7 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
+ 	const bool pagecache_folio = vmf->vma->vm_flags & VM_MAYSHARE;
+ 	u32 hash = hugetlb_fault_mutex_hash(mapping, vmf->pgoff);
+ 	bool folio_locked = true, new_anon_folio = false;
++	bool invalidate_locked = false;
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct mm_struct *mm = vma->vm_mm;
+ 	struct hstate *h = hstate_vma(vma);
+@@ -6036,15 +6037,19 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
+ 			ret = __vmf_anon_prepare(vmf);
+ 			if (unlikely(ret))
+ 				goto out;
+-		} else {
+-			/* Recheck EOF before consuming an inode reservation. */
+-			filemap_invalidate_lock_shared(mapping);
+-			if (!hugetlb_pgoff_valid(mapping, vmf->pgoff, /* partial= */ false)) {
+-				filemap_invalidate_unlock_shared(mapping);
+-				goto out;
+-			}
++			ret = VM_FAULT_SIGBUS;
+ 		}
+ 
++		/*
++		 * Recheck EOF and keep truncation out until the folio is in the
++		 * page cache, or until we mapped the new anonymous folio:
++		 * truncation unmaps or removes it afterwards.
++		 */
++		filemap_invalidate_lock_shared(mapping);
++		invalidate_locked = true;
++		if (!hugetlb_pgoff_valid(mapping, vmf->pgoff, /* partial= */ false))
++			goto out;
++
+ 		folio = alloc_hugetlb_folio(vma, vmf->address, false);
+ 		if (IS_ERR(folio)) {
+ 			/*
+@@ -6063,8 +6068,6 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
+ 				ret = vmf_error(PTR_ERR(folio));
+ 			else
+ 				ret = 0;
+-			if (pagecache_folio)
+-				filemap_invalidate_unlock_shared(mapping);
+ 			goto out;
+ 		}
+ 		folio_zero_user(folio, vmf->real_address);
+@@ -6085,10 +6088,10 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
+ 							folio);
+ 				folio_put(folio);
+ 				ret = VM_FAULT_SIGBUS;
+-				filemap_invalidate_unlock_shared(mapping);
+ 				goto out;
+ 			}
+ 			filemap_invalidate_unlock_shared(mapping);
++			invalidate_locked = false;
+ 			folio_set_hugetlb_migratable(folio);
+ 		} else {
+ 			new_anon_folio = true;
+@@ -6187,6 +6190,8 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
+ 	 */
+ 	spin_unlock(vmf->ptl);
+ out:
++	if (invalidate_locked)
++		filemap_invalidate_unlock_shared(mapping);
+ 	hugetlb_vma_unlock_read(vma);
+ 
+ 	/*
+diff --git a/mm/rmap.c b/mm/rmap.c
+index f35b671d2651..4193793158bc 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -48,7 +48,7 @@
+  * hugetlbfs PageHuge() take locks in this order:
+  *   hugetlb_fault_mutex (hugetlbfs specific page fault mutex)
+  *     vma_lock (hugetlb specific lock for pmd_sharing)
+- *       mapping->invalidate_lock (when allocating page cache folios)
++ *       mapping->invalidate_lock (when allocating folios)
+  *         folio_lock
+  *           mapping->i_mmap_rwsem (also used for hugetlb pmd sharing)
+  */
+-- 
+2.47.3
+

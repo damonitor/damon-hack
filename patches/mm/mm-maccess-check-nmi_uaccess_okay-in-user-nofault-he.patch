@@ -1,0 +1,91 @@
+From: James Houghton <jthoughton@google.com>
+Date: Tue, 1 Dec 2026 21:19:26 +0000
+Subject: [PATCH] mm/maccess: check nmi_uaccess_okay() in user nofault helpers
+
+Unlike copy_from_user_nofault(), which checks nmi_uaccess_okay() before
+accessing user memory, copy_to_user_nofault(),
+strncpy_from_user_nofault(), and strnlen_user_nofault() do not.
+
+On x86, nmi_uaccess_okay() verifies that cpu_tlbstate.loaded_mm matches
+current->mm.  Even when current->mm is non-NULL, the active CR3 can point
+to a different address space in several windows:
+
+ - during context_switch() between switch_mm_irqs_off() and switch_to(),
+ - during kthread_use_mm() between assigning tsk->mm and completing
+   switch_mm_irqs_off(), and
+ - while a temporary mm (such as text_poke_mm or efi_mm) is loaded via
+   use_temporary_mm().
+
+When an NMI, kprobe, tracepoint, or BPF tracing program invokes
+strncpy_from_user_nofault() or strnlen_user_nofault() (for example via
+bpf_probe_read_user_str() or fetch_store_string_user()) during one of
+these windows, the access proceeds against the wrong page tables.  While
+bpf_probe_write_user() already checks nmi_uaccess_okay() itself,
+copy_to_user_nofault() is exported and should provide the same guarantee
+as the rest of the user nofault helpers.
+
+Check nmi_uaccess_okay() in copy_to_user_nofault(),
+strncpy_from_user_nofault(), and strnlen_user_nofault(), failing with
+-EFAULT (or 0 for strnlen_user_nofault()) if the loaded mm does not match
+current->mm.
+
+Link: https://patch.msgid.link/20261201211926.3463573-1-jthoughton@google.com
+Fixes: 3d7081822f7f ("uaccess: Add non-pagefault user-space read functions")
+Fixes: 1d1585ca0f48 ("uaccess: Add non-pagefault user-space write function")
+Signed-off-by: James Houghton <jthoughton@google.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/bug/linux-5fcfa8c4-b00c-4ee4-95c6-4b24ec497bca
+Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Acked-by: Alexei Starovoitov <ast@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Masami Hiramatsu <mhiramat@kernel.org>
+Cc: Ingo Molnar <mingo@kernel.org>
+Cc: Andrii Nakryiko <andrii@kernel.org>
+Cc: Daniel Borkmann <daniel@iogearbox.net>
+Cc: <stable@vger.kernel.org>
+
+ mm/maccess.c |    9 +++++++++
+ 1 file changed, 9 insertions(+)
+---
+ mm/maccess.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/mm/maccess.c b/mm/maccess.c
+index 486559d68858..7221cd7b98c5 100644
+--- a/mm/maccess.c
++++ b/mm/maccess.c
+@@ -150,6 +150,9 @@ long copy_to_user_nofault(void __user *dst, const void *src, size_t size)
+ {
+ 	long ret = -EFAULT;
+ 
++	if (!nmi_uaccess_okay())
++		return ret;
++
+ 	if (access_ok(dst, size)) {
+ 		pagefault_disable();
+ 		ret = __copy_to_user_inatomic(dst, src, size);
+@@ -188,6 +191,9 @@ long strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr,
+ 	if (unlikely(count <= 0))
+ 		return 0;
+ 
++	if (!nmi_uaccess_okay())
++		return -EFAULT;
++
+ 	pagefault_disable();
+ 	ret = strncpy_from_user(dst, unsafe_addr, count);
+ 	pagefault_enable();
+@@ -222,6 +228,9 @@ long strnlen_user_nofault(const void __user *unsafe_addr, long count)
+ {
+ 	int ret;
+ 
++	if (!nmi_uaccess_okay())
++		return 0;
++
+ 	pagefault_disable();
+ 	ret = strnlen_user(unsafe_addr, count);
+ 	pagefault_enable();
+-- 
+2.47.3
+

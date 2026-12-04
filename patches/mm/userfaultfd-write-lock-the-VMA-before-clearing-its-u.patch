@@ -1,0 +1,95 @@
+From: "Mike Rapoport (Microsoft)" <rppt@kernel.org>
+Date: Thu, 3 Dec 2026 19:15:21 +0200
+Subject: [PATCH] userfaultfd: write-lock the VMA before clearing its uffd
+ state
+
+Patch series "userfaultfd: fixes for sashiko reports", v2.
+
+These are fixes for userfaultfd bugs reported by sashiko, plus a THP
+variant of one of them found while looking at the reports.
+
+The first patch closes a race between closing a userfaultfd and uffd
+operations of another userfaultfd of the same mm that can leave a
+writable PTE with the uffd marker bit set.
+
+The next two make UFFDIO_MOVE mark moved zero pages and THPs soft-dirty,
+like it does for other PTEs and for the huge zero page.
+
+The last one makes uffd-unit-tests free the test context when its setup
+fails.
+
+
+This patch (of 4):
+
+UFFDIO_COPY and other uffd operations run under the per-VMA lock. They
+check that the VMA is registered with a userfaultfd, but not that it is
+registered with the userfaultfd that issued the operation.
+
+When a userfaultfd is closed, userfaultfd_release_all() clears the uffd
+state of its VMAs without write-locking them. Another userfaultfd of the
+same mm can then install a write-protected PTE in a part of the VMA that
+userfaultfd_clear_ptes() has already walked. The PTE keeps its uffd bit
+after the VMA is unregistered, and a later write fault makes it writable
+with the uffd bit still set.
+
+  close(uffd1)                        UFFDIO_COPY(uffd2, MODE_WP)
+
+  userfaultfd_release_all()
+    mmap_write_lock()
+    userfaultfd_clear_vma()
+      userfaultfd_clear_ptes()
+        change_protection()
+          // walks past addr
+                                      lock_vma_under_rcu()
+                                      validate_dst_vma()
+                                      // installs PTE with the uffd bit
+                                      // at addr
+                                      vma_end_read()
+      userfaultfd_reset_ctx()
+        vma_start_write()
+    mmap_write_unlock()
+
+  write fault at addr
+    do_wp_page()
+      // the PTE becomes writable with the uffd bit set
+
+UFFDIO_UNREGISTER is not affected since commit 35f7ecd55ce7
+("mm/userfaultfd: write-lock the VMA before waking waiters when
+unregistering").
+
+Write-lock the VMA in userfaultfd_clear_ptes() before walking it.
+
+Link: https://lore.kernel.org/20261203-fixes-uffd-sashiko-v2-0-308ce557a7b6@kernel.org
+Link: https://patch.msgid.link/20261203-fixes-uffd-sashiko-v2-1-308ce557a7b6@kernel.org
+Fixes: c88033efe9a3 ("mm/userfaultfd: reset ptes when close() for wr-protected ones")
+Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/bug/linux-5cddfd13-146a-47fc-97f8-feca4b2339b4
+Reviewed-by: Suren Baghdasaryan <surenb@google.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Peter Xu <peterx@redhat.com>
+
+ mm/userfaultfd.c |    3 +++
+ 1 file changed, 3 insertions(+)
+---
+ mm/userfaultfd.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 64e46fe00081..ddf2d5003602 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -2221,6 +2221,9 @@ static void userfaultfd_clear_ptes(struct vm_area_struct *vma,
+ 	if (!userfaultfd_protected(vma))
+ 		return;
+ 
++	/* keep uffd operations under the per-VMA lock away from the walk */
++	vma_start_write(vma);
++
+ 	if (userfaultfd_wp(vma))
+ 		mm_cp_flags |= MM_CP_UFFD_WP_RESOLVE;
+ 	if (userfaultfd_rwp(vma))
+-- 
+2.47.3
+

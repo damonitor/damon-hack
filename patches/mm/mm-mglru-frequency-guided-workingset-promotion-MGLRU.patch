@@ -1,5 +1,5 @@
 From: Kairui Song <kasong@tencent.com>
-Date: Wed, 2 Dec 2026 04:18:47 +0800
+Date: Fri, 4 Dec 2026 01:02:38 +0800
 Subject: [PATCH] mm/mglru: frequency guided workingset promotion (MGLRU-FG)
 
 Complement MGLRU's eviction-time tier-PID protection with access-time
@@ -89,7 +89,7 @@ PG_workingset and PG_referenced are no longer independent flags under
 MGLRU, so existing raw folio_test_*() callers need to be adjusted, which
 is covered by the following commits.
 
-Link: https://patch.msgid.link/20261202-mglru-fg-v7-7-5965a96d86d0@tencent.com
+Link: https://patch.msgid.link/20261204-mglru-fg-v8-7-64f81c876c15@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Andrew Morton <akpm@linux-foundation.org>
@@ -139,23 +139,24 @@ Cc: zhaozhengzhuo <zhaozhengzhuo@uniontech.com>
 Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
+Cc: Aveline Noir <jm5905938@gmail.com>
 Cc: Ridong Chen <ridong.chen@linux.dev>
 
  include/linux/mm_inline.h |  107 +++++++----
  include/linux/mmzone.h    |  130 +++++++++----
  kernel/bounds.c           |    2
  mm/folio.c                |   49 -----
- mm/vmscan.c               |  339 ++++++++++++++++++++++++------------
+ mm/vmscan.c               |  340 ++++++++++++++++++++++++------------
  mm/workingset.c           |   47 ++--
- 6 files changed, 417 insertions(+), 257 deletions(-)
+ 6 files changed, 419 insertions(+), 256 deletions(-)
 ---
  include/linux/mm_inline.h | 107 +++++++-----
  include/linux/mmzone.h    | 126 +++++++++-----
  kernel/bounds.c           |   2 +-
  mm/folio.c                |  49 +-----
- mm/vmscan.c               | 341 +++++++++++++++++++++++++-------------
+ mm/vmscan.c               | 342 ++++++++++++++++++++++++++------------
  mm/workingset.c           |  47 +++---
- 6 files changed, 416 insertions(+), 256 deletions(-)
+ 6 files changed, 418 insertions(+), 255 deletions(-)
 
 diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
 index a86f680f1257..3cdad5765b58 100644
@@ -603,10 +604,10 @@ index 789875095f13..c3d0b73f4cf5 100644
  }
  EXPORT_SYMBOL(folio_add_lru);
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index c1b24e4029e2..1d69e433d194 100644
+index f1bc14403261..f0a950f244f9 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -818,38 +818,204 @@ enum folio_references {
+@@ -818,38 +818,207 @@ enum folio_references {
  };
  
  #ifdef CONFIG_LRU_GEN
@@ -698,7 +699,8 @@ index c1b24e4029e2..1d69e433d194 100644
 +		 * performance concern.
 +		 */
 +		if (!lruvec) {
-+			lruvec = lruvec_live_lock_irq(folio_lruvec(folio));
++			lruvec = folio_lruvec_live_get(folio);
++			spin_lock_irq(&lruvec->lru_lock);
 +			lrugen = &lruvec->lrugen;
  		}
 +		max_seq = READ_ONCE(lrugen->max_seq);
@@ -742,12 +744,13 @@ index c1b24e4029e2..1d69e433d194 100644
 -		folio_set_lru_refs(folio, 0);
 -	} else {
 -		folio_mark_accessed(folio);
--	}
--	return true;
 +	if (gen != old_gen)
 +		lru_gen_update_size(lruvec, folio, old_gen, gen);
-+	if (lruvec)
-+		lruvec_unlock_irq(lruvec);
++	if (lruvec) {
++		spin_unlock_irq(&lruvec->lru_lock);
++		folio_lruvec_live_put(lruvec);
+ 	}
+-	return true;
 +}
 +
 +/**
@@ -836,7 +839,7 @@ index c1b24e4029e2..1d69e433d194 100644
  {
  	return false;
  }
-@@ -884,7 +1050,8 @@ static enum folio_references folio_check_references(struct folio *folio,
+@@ -884,7 +1053,8 @@ static enum folio_references folio_check_references(struct folio *folio,
  		if (!referenced_ptes)
  			return FOLIOREF_RECLAIM;
  
@@ -846,7 +849,7 @@ index c1b24e4029e2..1d69e433d194 100644
  	}
  
  	referenced_folio = folio_test_clear_referenced(folio);
-@@ -3218,9 +3385,9 @@ static bool iterate_mm_list_nowalk(struct lruvec *lruvec, unsigned long seq)
+@@ -3218,9 +3388,9 @@ static bool iterate_mm_list_nowalk(struct lruvec *lruvec, unsigned long seq)
   * P term over the generations previously evicted, using the smoothing factor
   * 1/2; the D term isn't supported.
   *
@@ -859,7 +862,7 @@ index c1b24e4029e2..1d69e433d194 100644
   *
   * The error is the difference between the SP and the PV; the correction is to
   * turn off protection when SP>PV or turn on protection when SP<PV.
-@@ -3308,52 +3475,15 @@ static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
+@@ -3308,52 +3478,15 @@ static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
   *                          the aging
   ******************************************************************************/
  
@@ -914,7 +917,7 @@ index c1b24e4029e2..1d69e433d194 100644
  		if (new_gen >= 0 && new_gen != old_gen) {
  			if (increased)
  				*increased = false;
-@@ -3362,9 +3492,9 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
+@@ -3362,9 +3495,9 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
  
  		new_flags = old_flags;
  		new_gen = (old_gen + 1) % MAX_NR_GENS;
@@ -926,7 +929,7 @@ index c1b24e4029e2..1d69e433d194 100644
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  
  	if (increased)
-@@ -3372,7 +3502,7 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
+@@ -3372,7 +3505,7 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
  	return new_gen;
  }
  
@@ -935,7 +938,7 @@ index c1b24e4029e2..1d69e433d194 100644
  static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen)
  {
  	int new_gen;
-@@ -3381,6 +3511,7 @@ static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen
+@@ -3381,6 +3514,7 @@ static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen
  	new_gen = __folio_inc_gen(folio, old_gen, &gen_increased);
  	if (gen_increased)
  		lru_gen_update_size(lruvec, folio, old_gen, new_gen);
@@ -943,7 +946,7 @@ index c1b24e4029e2..1d69e433d194 100644
  	return new_gen;
  }
  
-@@ -3575,25 +3706,25 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
+@@ -3575,25 +3709,25 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
  		struct lruvec *lruvec, struct folio *folio, bool dirty)
  {
  	int new_gen, old_gen, type;
@@ -976,7 +979,7 @@ index c1b24e4029e2..1d69e433d194 100644
  	}
  }
  
-@@ -3999,8 +4130,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+@@ -3999,8 +4133,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
  		while (pos != head) {
  			struct folio *folio = list_entry(pos, struct folio, lru);
  			long nr_pages = folio_nr_pages(folio);
@@ -987,7 +990,7 @@ index c1b24e4029e2..1d69e433d194 100644
  			bool gen_increased;
  
  			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
-@@ -4020,13 +4151,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+@@ -4020,13 +4154,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
  				delta += nr_pages;
  				batch_end = &folio->lru;
  
@@ -1003,7 +1006,7 @@ index c1b24e4029e2..1d69e433d194 100644
  			} else {
  				flush_lru_batch(head, &batch_end, target_list);
  				list_move(&folio->lru, &lrugen->folios[new_gen][type][zone]);
-@@ -4756,9 +4882,8 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+@@ -4756,9 +4885,8 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
  	int type = folio_is_file_lru(folio);
  	int zone = folio_zonenum(folio);
  	int delta = folio_nr_pages(folio);
@@ -1015,7 +1018,7 @@ index c1b24e4029e2..1d69e433d194 100644
  	struct lru_gen_folio *lrugen = &lruvec->lrugen;
  
  	VM_WARN_ON_ONCE_FOLIO(gen >= MAX_NR_GENS, folio);
-@@ -4783,17 +4908,15 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
+@@ -4783,17 +4911,15 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
  		return false;
  
  	/* protected */
@@ -1038,7 +1041,7 @@ index c1b24e4029e2..1d69e433d194 100644
  		return true;
  	}
  
-@@ -4823,10 +4946,6 @@ static bool isolate_folio(struct lruvec *lruvec, struct folio *folio, struct sca
+@@ -4823,10 +4949,6 @@ static bool isolate_folio(struct lruvec *lruvec, struct folio *folio)
  		return false;
  	}
  
@@ -1049,7 +1052,7 @@ index c1b24e4029e2..1d69e433d194 100644
  	success = lru_gen_del_folio(lruvec, folio, true);
  	VM_WARN_ON_ONCE_FOLIO(!success, folio);
  
-@@ -4938,13 +5057,14 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
+@@ -4938,13 +5060,14 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
  	struct ctrl_pos sp, pv;
  
  	/*
@@ -1069,7 +1072,7 @@ index c1b24e4029e2..1d69e433d194 100644
  		if (!positive_ctrl_err(&sp, &pv))
  			break;
  	}
-@@ -5122,12 +5242,11 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+@@ -5122,12 +5245,11 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
  		}
  
  		/*

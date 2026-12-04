@@ -1,0 +1,53 @@
+From: Haoxiang Li <haoxiang_li2024@163.com>
+Date: Wed, 2 Dec 2026 21:28:57 +0800
+Subject: [PATCH] rapidio: tsi721: disable MSI/MSI-X on master port setup
+ failure
+
+tsi721_setup_mport() enables MSI-X or MSI before tsi721_request_irq().  If
+any subsequent operation fails, the allocated interrupt vectors are not
+released.  This leaks interrupt resources and leaves MSI-X or MSI enabled,
+which can prevent subsequent probe attempts from enabling either interrupt
+mode.  Disable MSI-X or MSI on error path.
+
+Link: https://patch.msgid.link/20261202132857.158019-1-haoxiang_li2024@163.com
+Fixes: 9eaa3d9bb2c4 ("rapidio/tsi721: add DMA engine support")
+Signed-off-by: Haoxiang Li <haoxiang_li2024@163.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Matt Porter <mporter@kernel.crashing.org>
+Cc: Alexandre Bounine <alex.bou9@gmail.com>
+Cc: Dan Carpenter <error27@gmail.com>
+
+ drivers/rapidio/devices/tsi721.c |    7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+---
+ drivers/rapidio/devices/tsi721.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/rapidio/devices/tsi721.c b/drivers/rapidio/devices/tsi721.c
+index 0953a3945958..3c96e5fd84a3 100644
+--- a/drivers/rapidio/devices/tsi721.c
++++ b/drivers/rapidio/devices/tsi721.c
+@@ -2737,7 +2737,7 @@ static int tsi721_setup_mport(struct tsi721_device *priv)
+ 	if (err) {
+ 		tsi_err(&pdev->dev, "Unable to get PCI IRQ %02X (err=0x%x)",
+ 			pdev->irq, err);
+-		return err;
++		goto err_disable_msi;
+ 	}
+ 
+ #ifdef CONFIG_RAPIDIO_DMA_ENGINE
+@@ -2767,6 +2767,11 @@ static int tsi721_setup_mport(struct tsi721_device *priv)
+ 
+ err_exit:
+ 	tsi721_free_irq(priv);
++err_disable_msi:
++	if (priv->flags & TSI721_USING_MSIX)
++		pci_disable_msix(pdev);
++	else if (priv->flags & TSI721_USING_MSI)
++		pci_disable_msi(pdev);
+ 	return err;
+ }
+ 
+-- 
+2.47.3
+

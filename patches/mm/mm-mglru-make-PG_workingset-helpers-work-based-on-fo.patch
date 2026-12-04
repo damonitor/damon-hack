@@ -1,5 +1,5 @@
 From: Kairui Song <kasong@tencent.com>
-Date: Wed, 2 Dec 2026 04:18:57 +0800
+Date: Fri, 4 Dec 2026 01:02:48 +0800
 Subject: [PATCH] mm/mglru: make PG_workingset helpers work based on folio LRU
  refs
 
@@ -20,7 +20,9 @@ The set stays reserved for the classical LRU, as under MGLRU the refs
 count is maintained by folio_inc_lru_refs(): it now warns when the folio
 is on a gen list, where the raw bit would corrupt its refs count.
 
-The one PageWorkingset() user in erofs is converted to the folio helper.
+MADV_COLD, the one caller that runs on an on-list folio, sets the
+count with folio_set_lru_refs() instead. The one PageWorkingset() user
+in erofs is converted to the folio helper.
 
 There is no behavior change for the classical LRU: it does not maintain
 the refs count, so for a folio that was never on a gen list the test is
@@ -28,7 +30,7 @@ equivalent to the PG_workingset bit test.
 
 This prepares the convention for follow up MGLRU change.
 
-Link: https://patch.msgid.link/20261202-mglru-fg-v7-17-5965a96d86d0@tencent.com
+Link: https://patch.msgid.link/20261204-mglru-fg-v8-17-64f81c876c15@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Zhao Zhengzhuo <zhaozhengzhuo@uniontech.com>
@@ -78,6 +80,7 @@ Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
 Cc: Tianyi Chen <hi@tychen.cc>
+Cc: Aveline Noir <jm5905938@gmail.com>
 Cc: Ridong Chen <ridong.chen@linux.dev>
 
  fs/btrfs/compression.c     |    1 +
@@ -85,16 +88,18 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
  include/linux/mm_inline.h  |   30 ++++++++++++++++++++++++++++++
  include/linux/page-flags.h |    2 --
  mm/filemap.c               |    1 +
+ mm/madvise.c               |    2 +-
  mm/page_io.c               |    1 +
- 6 files changed, 35 insertions(+), 3 deletions(-)
+ 7 files changed, 36 insertions(+), 4 deletions(-)
 ---
  fs/btrfs/compression.c     |  1 +
  fs/erofs/zdata.c           |  3 ++-
  include/linux/mm_inline.h  | 30 ++++++++++++++++++++++++++++++
  include/linux/page-flags.h |  2 --
  mm/filemap.c               |  1 +
+ mm/madvise.c               |  2 +-
  mm/page_io.c               |  1 +
- 6 files changed, 35 insertions(+), 3 deletions(-)
+ 7 files changed, 36 insertions(+), 4 deletions(-)
 
 diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
 index ad90e14032db..127c5ee38979 100644
@@ -130,7 +135,7 @@ index e981e371d6c2..34ee41e1ccdc 100644
  				psi_memstall_enter(&pflags);
  				memstall = 1;
 diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
-index 65bf16503b8b..4dac237f5f57 100644
+index 11fb6001d795..51e896d4e07b 100644
 --- a/include/linux/mm_inline.h
 +++ b/include/linux/mm_inline.h
 @@ -306,6 +306,21 @@ static inline void folio_migrate_lru_refs(struct folio *new, const struct folio
@@ -155,7 +160,7 @@ index 65bf16503b8b..4dac237f5f57 100644
  #ifdef CONFIG_LRU_GEN
  static inline bool lru_gen_is_old(struct lruvec *lruvec, int type, int gen)
  {
-@@ -559,6 +574,21 @@ static inline void folio_clear_lru_refs(struct folio *folio)
+@@ -554,6 +569,21 @@ static inline void folio_clear_lru_refs(struct folio *folio)
  		folio_clear_referenced(folio);
  }
  
@@ -202,6 +207,19 @@ index 64eefcdb24b3..b529d7511cbd 100644
  #include <linux/leafops.h>
  #include <linux/syscalls.h>
  #include <linux/mman.h>
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 28ffaf921e9f..27a038652e99 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -380,7 +380,7 @@ static void madvise_cold_prep_folio(struct folio *folio)
+ 	if (!lru_gen_enabled()) {
+ 		folio_clear_lru_refs(folio);
+ 		if (folio_test_active(folio))
+-			folio_set_workingset(folio);
++			folio_set_lru_refs(folio, LRU_REFS_WORKINGSET);
+ 	} else {
+ 		folio_test_clear_young(folio);
+ 	}
 diff --git a/mm/page_io.c b/mm/page_io.c
 index a57cdcf2892d..12deab296718 100644
 --- a/mm/page_io.c
