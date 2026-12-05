@@ -1,0 +1,88 @@
+From: Wei Yang <albinwyang@tencent.com>
+Date: Sat, 5 Dec 2026 11:14:49 +0800
+Subject: [PATCH] mm/swap: skip devices without SWP_PAGE_DISCARD in
+ swap_sync_discard()
+
+swap_sync_discard() walks swap_active_head and, for every device, drops
+and re-takes the global swap_lock and does a get/put_swap_device() round
+trip.  A device without SWP_PAGE_DISCARD can never make this function
+return true, because swap_do_scheduled_discard() is only reached under
+that flag.  For such devices all of that work is pure overhead.
+
+Skip them without dropping swap_lock.  A skipped device cannot affect ret
+or any global state, so folio_alloc_swap() behaves identically.  Holding
+the lock keeps 'next' on the list (plist_del() takes the same lock), so
+the plist_node_empty() re-check below is unnecessary here; visited devices
+still unlock/relock and re-validate as before.  The inner check after
+spin_unlock() is redundant, so drop it as well.
+
+We backported the upstream swap sync-discard changes into our 6.6-based
+kernel.  LTP/stress-ng swap stress testing then drove swap 100% full and
+triggered a hung_task panic: the vmcore showed 17 of 256 CPUs spinning on
+swap_lock here, with 25 active devices and none carrying SWP_PAGE_DISCARD,
+while the mmap_read_lock holder starved on block tags.
+
+With swap full, each failed folio_alloc_swap() on an order-0,
+non-swapcache folio walks all N devices, costing 1+N+N+1 global swap_lock
+operations plus N get/put round trips.  The walk is over swap_active_head,
+so an empty avail list no longer lets it exit early.  The same code is
+present in current mainline.
+
+Measured on v7.4-rc4, strictly paired on the same machine (26 x 256MB swap
+devices, 16 concurrent workers, 512MB MADV_PAGEOUT chunks, swap 100%
+full), unpatched vs patched:
+
+  folio_alloc_swap avg      32.745 us  ->  1.505 us   (21.8x)
+  allocations in 30s         916,734   ->  6,216,609  (6.8x)
+  per-page                   30.2 us   ->  4.0 us     (7.6x)
+  spinlock slowpath/alloc     27.1     ->  1.87       (14.5x lower)
+
+The per-allocation cost used to grow linearly with the device count and is
+now independent of it.
+
+Semantics are unchanged: swap stayed 100% full in both runs, so allocation
+outcomes were identical, and swap_do_scheduled_discard() had 0 hits.  A
+separate test with 25 no-flag devices plus one enabled with
+--discard=pages confirmed that flag-bearing devices still take the
+original path: swap_do_scheduled_discard() was called once per
+folio_alloc_swap() call, with no hung tasks or regression.
+
+Link: https://patch.msgid.link/20261205031449.319131-1-albin_yang@163.com
+Fixes: f9e82f99b377 ("mm/swapfile: fix list iteration when next node is removed during discard")
+Signed-off-by: Wei Yang <albinwyang@tencent.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Acked-by: Kairui Song <kasong@tencent.com>
+Cc: Christopher Li <chrisl@kernel.org>
+Cc: Nhat Pham <nphamcs@gmail.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Youngjun Park <youngjun.park@lge.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/swapfile.c |    5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+---
+ mm/swapfile.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index d59fa8220862..bad1e45878cc 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -1509,10 +1509,11 @@ static bool swap_sync_discard(void)
+ 	spin_lock(&swap_lock);
+ start_over:
+ 	plist_for_each_entry_safe(si, next, &swap_active_head, list) {
++		if (!(si->flags & SWP_PAGE_DISCARD))
++			continue;
+ 		spin_unlock(&swap_lock);
+ 		if (get_swap_device_info(si)) {
+-			if (si->flags & SWP_PAGE_DISCARD)
+-				ret = swap_do_scheduled_discard(si);
++			ret = swap_do_scheduled_discard(si);
+ 			put_swap_device(si);
+ 		}
+ 		if (ret)
+-- 
+2.47.3
+

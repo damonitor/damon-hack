@@ -1,0 +1,127 @@
+From: SJ Park <sj@kernel.org>
+Date: Fri, 4 Dec 2026 15:46:34 -0800
+Subject: [PATCH] mm/damon/core: apply damos core filter in
+ __damos_valid_target()
+
+DAMOS uses damos_access_pattern as the primary target region selection
+method.  Meanwhile, DAMOS core filters are used as a secondary method.
+The filters are applied when needed, in addition to damos access pattern
+check.
+
+There is no real reason to keep filters as secondary class.  DAMOS core
+filters are effectively applied on every place that damos_acces_pattern
+is applied.  The node_eligible_mem_bp DAMOS quota goal type handling is
+the only one exception.  Having DAMOS core filters handling in multiple
+places only makes it easy to add mistakes.  Also, probe_hits_wsum DAMOS
+core filter type is the only method to specify DAMOS target regions with
+probe_hits.  For this reason, core filters become the primary target
+region selection method in the attributes only monitoring mode.
+
+Treat DAMOS core filter as the primary method.  Handle core filters and
+damos_access_pattern together in the central region selection function,
+__damos_valid_target().  Update __damos_valid_target() to receive
+damon_target, to be able to apply core filters.
+
+The node_eligible_mem_bp DAMOS quota goal type intentionally ignores
+core filters.  Keep the behavior by splitting damos_access_pattern check
+logic out of __damos_valid_target(), and call it from the quota goal
+handling.
+
+Link: https://patch.msgid.link/20261204234637.93274-3-sj@kernel.org
+Signed-off-by: SJ Park <sj@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+
+ mm/damon/core.c |   31 +++++++++++++++++++------------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
+---
+ mm/damon/core.c | 31 +++++++++++++++++++------------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index 47295ac44408..6dfa31cd2207 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -2535,8 +2535,12 @@ static noinline_for_stack void kdamond_tune_intervals(struct damon_ctx *c)
+ 	damon_set_attrs(c, &new_attrs);
+ }
+ 
+-static bool __damos_valid_target(struct damon_region *r, struct damos *s,
+-		struct damon_ctx *c)
++static bool damos_core_filter_out(struct damon_ctx *ctx,
++		struct damon_target *t, struct damon_region *r,
++		struct damos *s);
++
++static bool damos_access_pattern_eligible(struct damon_region *r,
++		struct damos *s, struct damon_ctx *c)
+ {
+ 	unsigned long sz;
+ 	unsigned int nr_accesses = damon_nr_accesses_mvsum(r, c);
+@@ -2550,6 +2554,14 @@ static bool __damos_valid_target(struct damon_region *r, struct damos *s,
+ 		r->age <= s->pattern.max_age_region;
+ }
+ 
++static bool __damos_valid_target(struct damon_region *r, struct damos *s,
++		struct damon_ctx *c, struct damon_target *t)
++{
++	if (!damos_access_pattern_eligible(r, s, c))
++		return false;
++	return !damos_core_filter_out(c, t, r, s);
++}
++
+ /*
+  * damos_quota_is_set() - Return if the given quota is actually set.
+  * @quota:	The quota to check.
+@@ -2563,9 +2575,9 @@ static bool damos_quota_is_set(struct damos_quota *quota)
+ }
+ 
+ static bool damos_valid_target(struct damon_ctx *c, struct damon_region *r,
+-		struct damos *s)
++		struct damos *s, struct damon_target *t)
+ {
+-	bool ret = __damos_valid_target(r, s, c);
++	bool ret = __damos_valid_target(r, s, c, t);
+ 
+ 	if (!ret || !damos_quota_is_set(&s->quota) || !c->ops.get_scheme_score)
+ 		return ret;
+@@ -2896,9 +2908,6 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
+ 	}
+ 
+ 	if (c->ops.apply_scheme) {
+-		if (damos_core_filter_out(c, t, r, s))
+-			return;
+-		sz = damon_sz_region(r);
+ 		if (damos_quota_is_set(quota) &&
+ 				quota->charged_sz + sz > quota->esz) {
+ 			sz = ALIGN_DOWN(quota->esz - quota->charged_sz,
+@@ -2957,7 +2966,7 @@ static void damon_do_apply_schemes(struct damon_ctx *c,
+ 				s->max_nr_snapshots <= s->stat.nr_snapshots)
+ 			continue;
+ 
+-		if (damos_valid_target(c, r, s))
++		if (damos_valid_target(c, r, s, t))
+ 			damos_apply_scheme(c, t, r, s);
+ 
+ 		if (damon_is_last_region(r, t))
+@@ -3218,7 +3227,7 @@ static phys_addr_t damos_calc_eligible_bytes(struct damon_ctx *c,
+ 		damon_for_each_region(r, t) {
+ 			phys_addr_t addr, end_addr;
+ 
+-			if (!__damos_valid_target(r, s, c))
++			if (!damos_access_pattern_eligible(r, s, c))
+ 				continue;
+ 
+ 			/* Convert from core address units to physical bytes */
+@@ -3565,9 +3574,7 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
+ 			(DAMOS_MAX_SCORE + 1));
+ 	damon_for_each_target(t, c) {
+ 		damon_for_each_region(r, t) {
+-			if (!__damos_valid_target(r, s, c))
+-				continue;
+-			if (damos_core_filter_out(c, t, r, s))
++			if (!__damos_valid_target(r, s, c, t))
+ 				continue;
+ 			score = c->ops.get_scheme_score(c, r, s);
+ 			c->regions_score_histogram[score] +=
+-- 
+2.47.3
+

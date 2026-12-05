@@ -1,0 +1,118 @@
+From: Hui Zhu <zhuhui@kylinos.cn>
+Date: Fri, 4 Dec 2026 15:18:19 +0800
+Subject: [PATCH] mm: memcg: fix zero throttle delay on 32-bit kernels
+
+Patch series "mm: memcg: fix memory.high allocator throttling", v2.
+
+calculate_high_delay() turns how far a cgroup is over memory.high or
+memory.swap.high into a sleep penalty. Two independent defects corrupt
+that penalty, and since the caller treats "penalty_jiffies <= HZ / 100"
+as "nothing to do", a small result silently skips both the throttle and
+the MAX_RECLAIM_RETRIES reclaim loop.
+
+1/2: the u64 product is stored into an unsigned long before being shifted
+right 34 bits, so on 32-bit kernels it truncates to zero and throttling is
+completely inert there. Broken since v5.6.
+
+2/2: the u64 product itself wraps once a cgroup is about 130x over its
+limit (at HZ=1000), leaving an arbitrary result that can be exactly zero.
+memory.high has no lower bound, so a one-page limit with a few MB of usage
+gets there. Affects 64-bit kernels too. Broken since v5.4.
+
+v2 reworks both per Johannes Weiner's review [3] of Zhang Jiao's earlier
+patch [1]: the v1 overage cap is replaced by check_mul_overflow(), and
+calculate_high_delay() and the caller's penalty_jiffies are now u64, so
+the value is narrowed only after the caller's clamp. That also drops v1's
+in-function min(), which was undoing commit ff144e69f733 ("mm/memcg: move
+penalty delay clamping out of calculate_high_delay()"). The series is now
+9 insertions and 5 deletions instead of 19 and 2.
+
+The two problems stay separate patches: different regressions with
+different Fixes tags and stable lifetimes (e26733e0d0ec, v5.6, for the
+32-bit truncation; 0e4b01df8659, v5.4, for the overflow). Both are Cc'd to
+stable.
+
+This series consolidates the earlier duplicate work: Song Hu reported the
+overflow, proposed check_mul_overflow() [2] and co-developed the fix, and
+Zhang Jiao posted the first fix [1]. I offered Zhang Jiao a combined series
+with the overflow fix under his name and followed up a week later, but had
+no reply, so I am carrying it forward under my own name with credit to
+both.
+
+Verified: built for arm64 and for arm (multi_v7_defconfig plus MEMCG) with
+W=1, no warnings; checkpatch --strict is clean. The arithmetic matches
+exact 128-bit results across the whole tuning table and a 28M-case sweep:
+the reworked version is correct on every case, while the current code is
+wrong on 1439 of them at 64-bit and on all of them at 32-bit. Neither
+patch was run on real 32-bit hardware.
+
+
+This patch (of 2):
+
+calculate_high_delay() stores max_overage * max_overage * HZ, computed as
+u64, into an unsigned long before shifting it right by 34 bits in total.
+On 32-bit kernels the store truncates the value to its low 32 bits, so the
+shift always yields zero: memory.high and memory.swap.high throttling is
+completely inert there. And since the caller reads "penalty_jiffies <=
+HZ / 100" as "nothing to do", the MAX_RECLAIM_RETRIES reclaim loop is
+skipped as well.
+
+Keep the intermediate in u64 so the shifts see the full width. Also make
+the function return u64, and the caller's penalty_jiffies u64, so the
+value is narrowed only after the caller has clamped it to
+MEMCG_MAX_HIGH_DELAY_JIFFIES. Nothing changes on 64-bit kernels, where
+unsigned long is already 64 bits wide.
+
+Link: https://lore.kernel.org/cover.1796367145.git.zhuhui@kylinos.cn
+Link: https://patch.msgid.link/1ef1fa130f9bd4a94bf92335486729f05034c30d.1796367145.git.zhuhui@kylinos.cn
+Fixes: e26733e0d0ec ("mm, memcg: throttle allocators based on ancestral memory.high")
+Signed-off-by: Hui Zhu <zhuhui@kylinos.cn>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Shakeel Butt <shakeel.butt@linux.dev>
+Reviewed-by: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Chris Down <chris@chrisdown.name>
+Cc: Alireza Asgari <alireza@asgari.net>
+Cc: zhang jiao <zhangjiao2@cmss.chinamobile.com>
+Cc: Song Hu <husong@kylinos.cn>
+Cc: Tao Cui <cuitao@kylinos.cn>
+Cc: <stable@vger.kernel.org>
+
+ mm/memcontrol.c |    8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+---
+ mm/memcontrol.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 4289eb5a6d06..e8f5a3117ac9 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2623,10 +2623,10 @@ static u64 swap_find_max_overage(struct mem_cgroup *memcg)
+  * Get the number of jiffies that we should penalise a mischievous cgroup which
+  * is exceeding its memory.high by checking both it and its ancestors.
+  */
+-static unsigned long calculate_high_delay(unsigned int nr_pages,
+-					  u64 max_overage)
++static u64 calculate_high_delay(unsigned int nr_pages,
++				u64 max_overage)
+ {
+-	unsigned long penalty_jiffies;
++	u64 penalty_jiffies;
+ 
+ 	if (!max_overage)
+ 		return 0;
+@@ -2660,7 +2660,7 @@ static unsigned long calculate_high_delay(unsigned int nr_pages,
+  */
+ void __mem_cgroup_handle_over_high(gfp_t gfp_mask)
+ {
+-	unsigned long penalty_jiffies;
++	u64 penalty_jiffies;
+ 	unsigned long pflags;
+ 	unsigned long nr_reclaimed;
+ 	unsigned int nr_pages = current->memcg_nr_pages_over_high;
+-- 
+2.47.3
+
