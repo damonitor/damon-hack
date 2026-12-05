@@ -14,8 +14,8 @@ git push sj linus/master:master
 git push sj mm.akpm/mm-new:refs/heads/mm-new --force
 git push sj mm.akpm/mm-unstable:refs/heads/mm-unstable --force
 git push sj mm.akpm/mm-stable:refs/heads/mm-stable --force
-git push sj damon/for-next --force
-git push sj damon/for-next-fixes --force
+git push sj damon-for-next --force
+git push sj damon-for-next-fixes --force
 git push sj mm/for-next:refs/heads/mm-for-next --force
 git push sj mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
@@ -25,8 +25,8 @@ git push sj.gh linus/master:master
 git push sj.gh mm.akpm/mm-new:refs/heds/mm-new --force
 git push sj.gh mm.akpm/mm-unstable:refs/heads/mm-unstable --force
 git push sj.gh mm.akpm/mm-stable:refs/heads/mm-stable --force
-git push sj.gh damon/for-next --force
-git push sj.gh damon/for-next-fixes --force
+git push sj.gh damon-for-next --force
+git push sj.gh damon-for-next-fixes --force
 git push sj.gh mm/for-next:refs/heads/mm-for-next --force
 git push sj.gh mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
@@ -36,8 +36,8 @@ git push damon.gh linus/master:master
 git push damon.gh mm.akpm/mm-new:refs/heads/mm-new --force
 git push damon.gh mm.akpm/mm-unstable:refs/heads/mm-unstable --force
 git push damon.gh mm.akpm/mm-stable:refs/heads/mm-stable --force
-git push damon.gh damon/for-next:refs/heads/for-next --force
-git push damon.gh damon/for-next-fixes:refs/heds/for-next-fixes --force
+git push damon.gh damon-for-next:refs/heads/for-next --force
+git push damon.gh damon-for-next-fixes:refs/heds/for-next-fixes --force
 git push damon.gh mm/for-next:refs/heads/mm-for-next --force
 git push damon.gh mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
@@ -59,11 +59,11 @@ fi
 
 if [ "$force_push" = "true" ]
 then
-	git push damon refs/heads/damon/for-next:for-next --force
-	git push damon refs/heads/damon/for-next-fixes:for-next-fixes --force
+	git push damon refs/heads/damon-for-next:for-next --force
+	git push damon refs/heads/damon-for-next-fixes:for-next-fixes --force
 else
-	git push damon refs/heads/damon/for-next:for-next
-	git push damon refs/heads/damon/for-next-fixes:for-next-fixes
+	git push damon refs/heads/damon-for-next:for-next
+	git push damon refs/heads/damon-for-next-fixes:for-next-fixes
 fi
 
 echo
