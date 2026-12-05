@@ -39,7 +39,7 @@ commits="$damon_next_baseline..${damon_next_commit}"
 
 commit_msg="$commit_msg
 
-Assembled tree: $(git rev-parse $damon_next_commit)"
+Assembled tree: $(git describe $damon_next_commit)"
 
 echo "git-rm old patches"
 git -C "$bindir" rm -r "$dest_dir" > /dev/null
