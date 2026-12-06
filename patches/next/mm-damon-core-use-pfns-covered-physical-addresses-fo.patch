@@ -1,0 +1,70 @@
+From: SJ Park <sj@kernel.org>
+Date: Sun, 6 Dec 2026 15:15:10 -0800
+Subject: [PATCH] mm/damon/core: use pfns covered physical addresses for
+ eligible_mem_bp
+
+For DAMOS_ELIGIBLE_MEM_BP DAMOS quota goal type,
+damos_calc_eligible_bytes() walks folios of each region.  The walk start
+and end addresses are calculated entirely in the phys_addr_t.  To
+retrieve the folio in the loop, it converts the current walking address
+to pfn.  To advance to the next folio, the pfn is again be converted to
+the physical address.
+
+In some systems, phys_addr_t and pfn may have different types.  For
+example, in 32bit systems having Physical Address Extension, phys_addr_t
+is 64 bits while pfn uses 32bits.  In such systems, converting a
+physical address to pfn may lose some bits.  The physical address that
+is converted back from the information-loss pfn could be lower than the
+original address.
+
+As a result, the walk loop can continue infinitely.  The user impact is
+bad.  From the user's perspective, DAMON stops doing expected works.
+The kdamond fully consumes the assigned CPU.  The kdamond does not
+respond to any user request.  Users cannot stop the infinite loop, until
+the system is reboot.
+
+Fix the issue by setting a upper limit of the physical addresses.  The
+limit is set to the highest addreess that pfn-based conversion can be
+done without the information loss.
+
+Signed-off-by: SJ Park <sj@kernel.org>
+---
+ mm/damon/core.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index 3c3281fd3126..d7ab27d66671 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -3543,6 +3543,17 @@ static unsigned long damos_get_node_memcg_used_bp(
+ }
+ 
+ #ifdef CONFIG_DAMON_PADDR
++
++static phys_addr_t damon_phys_addr(unsigned long addr, unsigned long addr_unit)
++{
++	phys_addr_t pa;
++
++	pa = (phys_addr_t)addr * addr_unit;
++	if (sizeof(phys_addr_t) != sizeof(unsigned long))
++		pa = min(pa, PFN_PHYS(ULONG_MAX) -1 + PAGE_SIZE);
++	return pa;
++}
++
+ /*
+  * damos_calc_eligible_bytes() - Calculate raw eligible bytes per node.
+  * @c:		The DAMON context.
+@@ -3574,8 +3585,8 @@ static phys_addr_t damos_calc_eligible_bytes(struct damon_ctx *c,
+ 				continue;
+ 
+ 			/* Convert from core address units to physical bytes */
+-			addr = (phys_addr_t)r->ar.start * c->addr_unit;
+-			end_addr = (phys_addr_t)r->ar.end * c->addr_unit;
++			addr = damon_phys_addr(r->ar.start, c->addr_unit);
++			end_addr = damon_phys_addr(r->ar.end, c->addr_unit);
+ 			while (addr < end_addr) {
+ 				struct folio *folio;
+ 				phys_addr_t folio_start, folio_end;
+-- 
+2.47.3
+
