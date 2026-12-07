@@ -1,0 +1,66 @@
+From: Chris Mason <mason@kernel.org>
+Date: Fri, 4 Dec 2026 12:39:28 -0500
+Subject: [PATCH] mm: list_lru: fix XArray node leak at destroy
+
+memcg_destroy_list_lru() tears down lru->xa by erasing its entries,
+and relies on the XArray to free each node once its last entry is
+gone. That is not how an XArray is torn down. A node can exist
+without entries, and nothing frees that one; it also keeps the count
+of its parent up, so the parent and everything above it stay
+allocated as well. The API has xa_destroy() for this: free the
+entries, then call it to free the nodes.
+
+Empty nodes come from a store that gave up partway. xas_create()
+builds the path to a new index one level at a time, and links each
+node into the tree before it allocates the next. If that allocation
+fails, the linked node stays. This is by design: once xas_nomem()
+has refilled the cache, the retry descends into the node and
+completes the path, and later stores reuse it too. But if the retry
+cannot allocate either, the store returns -ENOMEM and the node stays
+empty. __memcg_list_lru_alloc() gets there with GFP_NOWAIT when the
+page cache allocates a node under memory pressure.
+
+The leak is small, a few nodes per list_lru, and shows at umount.
+
+Fix it by calling xa_destroy() once the entries are freed.
+
+Link: https://patch.msgid.link/20261204173929.2355221-1-hannes@cmpxchg.org
+Fixes: bbca91cca9a9 ("mm: list_lru: replace linear array with xarray")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Johannes Weiner <hannes@cmpxchg.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Reviewed-by: Chris Down <chris@chrisdown.name>
+Tested-by: Chris Down <chris@chrisdown.name>
+  Link: https://lore.kernel.org/axXizDYakr9fde5J@chrisdown.name
+Acked-by: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Dave Chinner <david@fromorbit.com>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+
+ mm/list_lru.c |    3 +++
+ 1 file changed, 3 insertions(+)
+---
+ mm/list_lru.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+index d953fc77ae50..a5af8476d4e0 100644
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -513,6 +513,9 @@ static void memcg_destroy_list_lru(struct list_lru *lru)
+ 		xas_store(&xas, NULL);
+ 	}
+ 	xas_unlock_irq(&xas);
++
++	/* Erasing the entries leaves nodes that never held one; free those too. */
++	xa_destroy(&lru->xa);
+ }
+ 
+ static void memcg_reparent_list_lru_one(struct list_lru *lru, int nid,
+-- 
+2.47.3
+

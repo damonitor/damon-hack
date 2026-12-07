@@ -1,0 +1,65 @@
+From: Zhengchuan Liang <zcliangcn@gmail.com>
+Date: Sat, 5 Dec 2026 16:42:39 -0800
+Subject: [PATCH] mm/hugetlb: stop hashing address_space pointers for fault
+ mutexes
+
+hugetlb_fault_mutex_hash() hashes an address_space pointer and huge page
+index to select a mutex from a global table.  An unprivileged process can
+exercise it by faulting a HugeTLB memfd mapped with MAP_NORESERVE.  The
+mutex is selected before allocation, so the hash remains reachable when no
+huge pages are available and the fault returns SIGBUS.
+
+Fault timing under contention reveals whether chosen indices share a
+bucket.  These collisions allow exact recovery of the mapping pointer over
+the allocator-valid address range.  Since address_space is embedded at a
+fixed offset in struct hugetlbfs_inode_info, the leak also identifies the
+containing hugetlbfs_inode_cache object and replacement objects if its
+slab page is later reused.
+
+Hash only the page index and use mapping->host->i_ino as the seed.
+hugetlbfs assigns each inode a nonzero 32-bit value from get_next_ino()
+before exposing the inode, and the value remains stable for the inode's
+lifetime.  jhash2() mixes the inode number before reducing the result to
+the mutex table size; the seed does not need to be unique, random, or
+secret.  This keeps the same mapping and index on the same mutex while
+varying bucket selection by inode, without encoding a kernel address.
+
+Link: https://patch.msgid.link/20261206004239.3250411-1-zcliangcn@gmail.com
+Fixes: 8382d914ebf7 ("mm, hugetlb: improve page-fault scalability")
+Signed-off-by: Zhengchuan Liang <zcliangcn@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: Davidlohr Bueso <davidlohr@hp.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/hugetlb.c |    9 ++-------
+ 1 file changed, 2 insertions(+), 7 deletions(-)
+---
+ mm/hugetlb.c | 9 ++-------
+ 1 file changed, 2 insertions(+), 7 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 14fe7870a2c4..6433b1ffaae9 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -6169,13 +6169,8 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
+ #ifdef CONFIG_SMP
+ u32 hugetlb_fault_mutex_hash(struct address_space *mapping, pgoff_t idx)
+ {
+-	unsigned long key[2];
+-	u32 hash;
+-
+-	key[0] = (unsigned long) mapping;
+-	key[1] = idx;
+-
+-	hash = jhash2((u32 *)&key, sizeof(key)/(sizeof(u32)), 0);
++	const u32 hash = jhash2((u32 *)&idx, sizeof(idx) / sizeof(u32),
++				mapping->host->i_ino);
+ 
+ 	return hash & (num_fault_mutexes - 1);
+ }
+-- 
+2.47.3
+

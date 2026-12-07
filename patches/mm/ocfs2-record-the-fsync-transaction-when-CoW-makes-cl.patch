@@ -1,0 +1,47 @@
+From: Heming Zhao <heming.zhao@suse.com>
+Date: Sat, 5 Dec 2026 22:39:54 +0800
+Subject: [PATCH] ocfs2: record the fsync transaction when CoW makes clusters
+ writable
+
+ocfs2_make_clusters_writable() changes the extent tree to break a
+refcount sharing, but it does not record the transaction in the inode's
+datasync tid.  A subsequent O_DSYNC or fsync that relies on
+i_datasync_tid can therefore consider the CoW already committed and skip
+waiting for it.
+
+Record it before committing, at out_commit, so the error exits after the
+transaction started record it too: earlier loop iterations may already
+have dirtied extent tree buffers that ocfs2_commit_trans() will write.
+
+Link: https://patch.msgid.link/20261205143959.704982-6-joseph.qi@linux.alibaba.com
+Fixes: 2931cdcb4919 ("ocfs2: improve fsync efficiency and fix deadlock between aio_write and sync_file")
+Signed-off-by: Heming Zhao <heming.zhao@suse.com>
+Signed-off-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Co-developed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+
+ fs/ocfs2/refcounttree.c |    2 ++
+ 1 file changed, 2 insertions(+)
+---
+ fs/ocfs2/refcounttree.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/fs/ocfs2/refcounttree.c b/fs/ocfs2/refcounttree.c
+index 4f13b5a6faa7..0181993f5614 100644
+--- a/fs/ocfs2/refcounttree.c
++++ b/fs/ocfs2/refcounttree.c
+@@ -3360,6 +3360,8 @@ static int ocfs2_make_clusters_writable(struct super_block *sb,
+ 	}
+ 
+ out_commit:
++	ocfs2_update_inode_fsync_trans(handle, context->inode,
++				       context->get_clusters == ocfs2_di_get_clusters);
+ 	ocfs2_commit_trans(osb, handle);
+ 
+ out:
+-- 
+2.47.3
+

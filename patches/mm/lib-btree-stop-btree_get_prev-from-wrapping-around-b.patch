@@ -1,0 +1,53 @@
+From: Jyun-An Chen <jun930436@gmail.com>
+Date: Sun, 6 Dec 2026 07:07:23 +0800
+Subject: [PATCH] lib/btree: stop btree_get_prev() from wrapping around below
+ key 0
+
+When btree_get_prev() finds no smaller key in the leaf it descended to,
+it retries the search below retry_key, the key of the last inner node
+entry it followed.  Inner node keys are not updated when entries are
+removed, and find_level() lowers the rightmost inner key to the key it
+looks for, so that key can be 0 while the tree has no entry with key 0:
+after key 0 was removed, or after btree_remove() was called for a key 0
+that was not in the tree.  dec_key() then wraps it around to the
+largest possible key, and the search starts over at the end of the
+tree.  A btree_for_each_safe*() loop that reaches the bottom of such a
+tree never terminates.
+
+For example, with keys 0..51 in a btree32, removing key 0 and then
+walking the tree with btree_last() and btree_get_prev() returns 51..1,
+then 51..1 again, without end.
+
+There is no key below 0, so stop when retry_key is 0.
+
+Link: https://patch.msgid.link/20261205230723.96179-3-jun930436@gmail.com
+Fixes: 5db53f3e80de ("[LogFS] add new flash file system")
+Signed-off-by: Jyun-An Chen <jun930436@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: James Bottomley <james.bottomley@hansenpartnership.com>
+Cc: Martin K. Petersen <mkp@kernel.org>
+Cc: Nilesh Javali <njavali@marvell.com>
+Cc: QLOGIC ML <gr-qlogic-storage-upstream@marvell.com>
+
+ lib/btree.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+---
+ lib/btree.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/lib/btree.c b/lib/btree.c
+index 3c2560173c62..c245a14c31bf 100644
+--- a/lib/btree.c
++++ b/lib/btree.c
+@@ -346,7 +346,7 @@ void *btree_get_prev(struct btree_head *head, struct btree_geo *geo,
+ 		}
+ 	}
+ miss:
+-	if (retry_key) {
++	if (retry_key && !keyzero(geo, retry_key)) {
+ 		longcpy(key, retry_key, geo->keylen);
+ 		retry_key = NULL;
+ 		goto retry;
+-- 
+2.47.3
+

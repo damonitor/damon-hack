@@ -1,0 +1,116 @@
+From: Heming Zhao <heming.zhao@suse.com>
+Date: Sat, 5 Dec 2026 22:39:52 +0800
+Subject: [PATCH] ocfs2: add ocfs2_get_clusters_uncached()
+
+ocfs2_get_clusters() consults the extent map cache, which merges adjacent
+on-disk records into one.  A caller that needs to operate on one on-disk
+record at a time cannot use it: the returned range may span several
+records, and inserting the lookup result back into the cache is not
+wanted either.
+
+Factor the lookup into __ocfs2_get_clusters() with a cache flag and add
+ocfs2_get_clusters_uncached(), which reads the extent tree directly and
+leaves the cache alone.  ocfs2_get_clusters() keeps its current behaviour.
+
+No functional change.
+
+Link: https://patch.msgid.link/20261205143959.704982-4-joseph.qi@linux.alibaba.com
+Signed-off-by: Heming Zhao <heming.zhao@suse.com>
+Signed-off-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Co-developed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+
+ fs/ocfs2/extent_map.c |   34 ++++++++++++++++++++++++++--------
+ fs/ocfs2/extent_map.h |    3 +++
+ 2 files changed, 29 insertions(+), 8 deletions(-)
+---
+ fs/ocfs2/extent_map.c | 34 ++++++++++++++++++++++++++--------
+ fs/ocfs2/extent_map.h |  3 +++
+ 2 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/fs/ocfs2/extent_map.c b/fs/ocfs2/extent_map.c
+index eb5dcd17d437..2510e68fbde8 100644
+--- a/fs/ocfs2/extent_map.c
++++ b/fs/ocfs2/extent_map.c
+@@ -602,9 +602,9 @@ int ocfs2_xattr_get_clusters(struct inode *inode, u32 v_cluster,
+ 	return ret;
+ }
+ 
+-int ocfs2_get_clusters(struct inode *inode, u32 v_cluster,
+-		       u32 *p_cluster, u32 *num_clusters,
+-		       unsigned int *extent_flags)
++static int __ocfs2_get_clusters(struct inode *inode, u32 v_cluster,
++				u32 *p_cluster, u32 *num_clusters,
++				unsigned int *extent_flags, bool cache)
+ {
+ 	int ret;
+ 	unsigned int hole_len, flags = 0;
+@@ -617,10 +617,12 @@ int ocfs2_get_clusters(struct inode *inode, u32 v_cluster,
+ 		goto out;
+ 	}
+ 
+-	ret = ocfs2_extent_map_lookup(inode, v_cluster, p_cluster,
+-				      num_clusters, extent_flags);
+-	if (ret == 0)
+-		goto out;
++	if (cache) {
++		ret = ocfs2_extent_map_lookup(inode, v_cluster, p_cluster,
++					      num_clusters, extent_flags);
++		if (ret == 0)
++			goto out;
++	}
+ 
+ 	ret = ocfs2_read_inode_block(inode, &di_bh);
+ 	if (ret) {
+@@ -650,7 +652,8 @@ int ocfs2_get_clusters(struct inode *inode, u32 v_cluster,
+ 					      p_cluster, num_clusters);
+ 		flags = rec.e_flags;
+ 
+-		ocfs2_extent_map_insert_rec(inode, &rec);
++		if (cache)
++			ocfs2_extent_map_insert_rec(inode, &rec);
+ 	}
+ 
+ 	if (extent_flags)
+@@ -661,6 +664,21 @@ int ocfs2_get_clusters(struct inode *inode, u32 v_cluster,
+ 	return ret;
+ }
+ 
++int ocfs2_get_clusters(struct inode *inode, u32 v_cluster, u32 *p_cluster,
++		       u32 *num_clusters, unsigned int *extent_flags)
++{
++	return __ocfs2_get_clusters(inode, v_cluster, p_cluster, num_clusters,
++				    extent_flags, true);
++}
++
++int ocfs2_get_clusters_uncached(struct inode *inode, u32 v_cluster,
++				u32 *p_cluster, u32 *num_clusters,
++				unsigned int *extent_flags)
++{
++	return __ocfs2_get_clusters(inode, v_cluster, p_cluster, num_clusters,
++				    extent_flags, false);
++}
++
+ /*
+  * This expects alloc_sem to be held. The allocation cannot change at
+  * all while the map is in the process of being updated.
+diff --git a/fs/ocfs2/extent_map.h b/fs/ocfs2/extent_map.h
+index bc4ed59fb925..b5b2d511ef9d 100644
+--- a/fs/ocfs2/extent_map.h
++++ b/fs/ocfs2/extent_map.h
+@@ -32,6 +32,9 @@ void ocfs2_extent_map_insert_rec(struct inode *inode,
+ 
+ int ocfs2_get_clusters(struct inode *inode, u32 v_cluster, u32 *p_cluster,
+ 		       u32 *num_clusters, unsigned int *extent_flags);
++int ocfs2_get_clusters_uncached(struct inode *inode, u32 v_cluster,
++				u32 *p_cluster, u32 *num_clusters,
++				unsigned int *extent_flags);
+ int ocfs2_extent_map_get_blocks(struct inode *inode, u64 v_blkno, u64 *p_blkno,
+ 				u64 *ret_count, unsigned int *extent_flags);
+ 
+-- 
+2.47.3
+

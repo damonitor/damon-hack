@@ -1,0 +1,131 @@
+From: Heming Zhao <heming.zhao@suse.com>
+Date: Sat, 5 Dec 2026 22:39:53 +0800
+Subject: [PATCH] ocfs2: refactor ocfs2_lock_allocators() and add a dio variant
+
+ocfs2_lock_allocators() derives the worst case number of extent records
+from clusters_to_add + 2 * extents_to_split, which assumes the caller
+inserts one record per cluster.  A direct write does not: it allocates its
+whole contiguous range with a single ocfs2_add_inode_data() call, and
+ocfs2_add_clusters_in_btree() makes exactly one ocfs2_insert_extent()
+call, so at most one record is added.  It does not split an extent either,
+because unwritten extents are converted when the io is done.
+
+Factor the reservation into __ocfs2_lock_allocators() taking
+max_recs_needed directly.  ocfs2_lock_allocators() keeps its current
+computation, and ocfs2_lock_allocators_dio() passes one record when there
+is anything to allocate.
+
+Reserving metadata is still driven by ocfs2_num_free_extents(), which
+counts the free records in the rightmost leaf - the same block
+ocfs2_figure_insert_type() tests - so a tree that needs to grow still gets
+a metadata reservation.
+
+No functional change for existing callers.
+
+Link: https://patch.msgid.link/20261205143959.704982-5-joseph.qi@linux.alibaba.com
+Signed-off-by: Heming Zhao <heming.zhao@suse.com>
+Signed-off-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Co-developed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+
+ fs/ocfs2/suballoc.c |   50 ++++++++++++++++++++++++++++++++++++------
+ fs/ocfs2/suballoc.h |    5 ++++
+ 2 files changed, 49 insertions(+), 6 deletions(-)
+---
+ fs/ocfs2/suballoc.c | 50 +++++++++++++++++++++++++++++++++++++++------
+ fs/ocfs2/suballoc.h |  5 +++++
+ 2 files changed, 49 insertions(+), 6 deletions(-)
+
+diff --git a/fs/ocfs2/suballoc.c b/fs/ocfs2/suballoc.c
+index 23c9fbb31cbd..8c7e7b50efbc 100644
+--- a/fs/ocfs2/suballoc.c
++++ b/fs/ocfs2/suballoc.c
+@@ -3242,15 +3242,20 @@ int ocfs2_release_clusters(handle_t *handle,
+  *
+  * File systems which don't support holes call this from
+  * ocfs2_extend_allocation().
++ *
++ * @clusters_to_add is the number of data clusters to reserve.
++ * @max_recs_needed is the worst case number of extent records this
++ * allocation can add.  It is not always @clusters_to_add: a direct write
++ * inserts its whole contiguous range with one ocfs2_add_inode_data() call.
+  */
+-int ocfs2_lock_allocators(struct inode *inode,
+-			  struct ocfs2_extent_tree *et,
+-			  u32 clusters_to_add, u32 extents_to_split,
+-			  struct ocfs2_alloc_context **data_ac,
+-			  struct ocfs2_alloc_context **meta_ac)
++static int __ocfs2_lock_allocators(struct inode *inode,
++				   struct ocfs2_extent_tree *et,
++				   u32 clusters_to_add,
++				   u32 max_recs_needed,
++				   struct ocfs2_alloc_context **data_ac,
++				   struct ocfs2_alloc_context **meta_ac)
+ {
+ 	int ret = 0, num_free_extents;
+-	unsigned int max_recs_needed = clusters_to_add + 2 * extents_to_split;
+ 	struct ocfs2_super *osb = OCFS2_SB(inode->i_sb);
+ 
+ 	*meta_ac = NULL;
+@@ -3314,6 +3319,39 @@ int ocfs2_lock_allocators(struct inode *inode,
+ 	return ret;
+ }
+ 
++/*
++ * Reserve for an allocation which may add one extent record per cluster.  A
++ * buffered write inserts each cluster separately, and splitting an unwritten
++ * extent can add two more records.
++ */
++int ocfs2_lock_allocators(struct inode *inode,
++			  struct ocfs2_extent_tree *et,
++			  u32 clusters_to_add, u32 extents_to_split,
++			  struct ocfs2_alloc_context **data_ac,
++			  struct ocfs2_alloc_context **meta_ac)
++{
++	return __ocfs2_lock_allocators(inode, et, clusters_to_add,
++				       clusters_to_add + 2 * extents_to_split,
++				       data_ac, meta_ac);
++}
++
++/*
++ * A direct write allocates its whole contiguous range with a single
++ * ocfs2_add_inode_data() call, which inserts at most one extent record, and
++ * it does not split an extent here (unwritten extents are converted when the
++ * io is done).
++ */
++int ocfs2_lock_allocators_dio(struct inode *inode,
++			      struct ocfs2_extent_tree *et,
++			      u32 clusters_to_add,
++			      struct ocfs2_alloc_context **data_ac,
++			      struct ocfs2_alloc_context **meta_ac)
++{
++	return __ocfs2_lock_allocators(inode, et, clusters_to_add,
++				       clusters_to_add ? 1 : 0,
++				       data_ac, meta_ac);
++}
++
+ /*
+  * Read the inode specified by blkno to get suballoc_slot and
+  * suballoc_bit.
+diff --git a/fs/ocfs2/suballoc.h b/fs/ocfs2/suballoc.h
+index 6042abc032f9..b1b725857fc6 100644
+--- a/fs/ocfs2/suballoc.h
++++ b/fs/ocfs2/suballoc.h
+@@ -203,6 +203,11 @@ int ocfs2_lock_allocators(struct inode *inode, struct ocfs2_extent_tree *et,
+ 			  u32 clusters_to_add, u32 extents_to_split,
+ 			  struct ocfs2_alloc_context **data_ac,
+ 			  struct ocfs2_alloc_context **meta_ac);
++int ocfs2_lock_allocators_dio(struct inode *inode,
++			      struct ocfs2_extent_tree *et,
++			      u32 clusters_to_add,
++			      struct ocfs2_alloc_context **data_ac,
++			      struct ocfs2_alloc_context **meta_ac);
+ 
+ int ocfs2_test_inode_bit(struct ocfs2_super *osb, u64 blkno, int *res);
+ 
+-- 
+2.47.3
+

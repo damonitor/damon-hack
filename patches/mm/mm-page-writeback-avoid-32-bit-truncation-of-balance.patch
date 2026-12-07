@@ -1,0 +1,74 @@
+From: Jingyi Sun <1045704958@qq.com>
+Date: Sun, 6 Dec 2026 19:38:00 +0800
+Subject: [PATCH] mm/page-writeback: avoid 32-bit truncation of
+ balanced_dirty_ratelimit
+
+In wb_update_dirty_ratelimit(), balanced_dirty_ratelimit is computed with
+div_u64() and then clamped to write_bw:
+
+	balanced_dirty_ratelimit = div_u64((u64)task_ratelimit * write_bw,
+					   dirty_rate | 1);
+	if (unlikely(balanced_dirty_ratelimit > write_bw))
+		balanced_dirty_ratelimit = write_bw;
+
+Because balanced_dirty_ratelimit is unsigned long, on 32-bit architectures
+the 64-bit quotient is silently truncated to 32 bits before the comparison
+against write_bw.  The expected impact is that buffered writers on 32-bit
+can be throttled slightly too hard for about a second, which is very
+rare".
+
+When write bandwidth is moderately high and dirty_rate is small during an
+estimation interval (e.g.  dirty_rate == 0, making the divisor 1),
+(u64)task_ratelimit * write_bw can exceed 2^32 (starting around 181 MiB/s
+with pos_ratio == 2.0 or 256 MiB/s with pos_ratio == 1.0 on 4 KiB pages).
+If the truncated 32-bit result wraps below write_bw, it bypasses the clamp
+and stores an erroneously small value (or zero) in
+wb->balanced_dirty_ratelimit, distorting wb->dirty_ratelimit updates.
+
+This was verified on QEMU ARM32 (virt, cortex-a15): with write_bw = 131072
+pages/s (512 MiB/s), task_ratelimit = 131072, and dirty_rate = 0,
+balanced_dirty_ratelimit wrapped to 0 instead of being clamped to 131072;
+with write_bw = 200000 and task_ratelimit = 21475, it wrapped to 32704
+instead of 200000.
+
+Clamp the u64 quotient against write_bw with min_t(u64, ...) before
+assigning it to balanced_dirty_ratelimit.
+
+Link: https://patch.msgid.link/tencent_8B77365D820A03A16DF87AB48716BB531C07@qq.com
+Fixes: be3ffa276446 ("writeback: dirty rate control")
+Signed-off-by: Jingyi Sun <1045704958@qq.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+
+ mm/page-writeback.c |    8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+---
+ mm/page-writeback.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/mm/page-writeback.c b/mm/page-writeback.c
+index 5939f781fc54..5e3e70f2f560 100644
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -1380,13 +1380,13 @@ static void wb_update_dirty_ratelimit(struct dirty_throttle_control *dtc,
+ 	 * the dirty count meet the setpoint, but also where the slope of
+ 	 * pos_ratio is most flat and hence task_ratelimit is least fluctuated.
+ 	 */
+-	balanced_dirty_ratelimit = div_u64((u64)task_ratelimit * write_bw,
+-					   dirty_rate | 1);
+ 	/*
+ 	 * balanced_dirty_ratelimit ~= (write_bw / N) <= write_bw
+ 	 */
+-	if (unlikely(balanced_dirty_ratelimit > write_bw))
+-		balanced_dirty_ratelimit = write_bw;
++	balanced_dirty_ratelimit = min_t(u64,
++					 div_u64((u64)task_ratelimit * write_bw,
++						 dirty_rate | 1),
++					 write_bw);
+ 
+ 	/*
+ 	 * We could safely do this and return immediately:
+-- 
+2.47.3
+

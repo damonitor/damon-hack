@@ -1,0 +1,55 @@
+From: Ziheng Wei <zihengw03@163.com>
+Date: Sat, 5 Dec 2026 15:43:54 +0800
+Subject: [PATCH] lib/test_hmm: hold devmem_lock in dmirror_fops_release()
+
+dmirror_fops_release() iterates mdevice->devmem_chunks[0..devmem_count-1]
+and calls dmirror_device_evict_chunk() without holding
+mdevice->devmem_lock.  A concurrent HMM_DMIRROR_RELEASE ioctl calling
+dmirror_device_remove_chunks() under devmem_lock can free each chunk and
+the devmem_chunks array while dmirror_fops_release() is walking them,
+causing a use-after-free.
+
+Protect the devmem_chunks walk in dmirror_fops_release() with
+mdevice->devmem_lock, matching dmirror_device_remove_chunks().
+
+Found by LLM-assisted static analysis.
+
+Link: https://patch.msgid.link/20261205074354.83986-1-zihengw03@163.com
+Fixes: 744dd97752ef ("lib: test_hmm: evict device pages on file close to avoid use-after-free")
+Signed-off-by: Ziheng Wei <zihengw03@163.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Tested-by: Andrew Morton <akpm@linux-foundation.org>
+  Link: https://lore.kernel.org/20261205155023.075eafd003c2d06fee0d88c3@linux-foundation.org
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Leon Romanovsky <leon@kernel.org>
+Cc: <stable@vger.kernel.org>
+
+ lib/test_hmm.c |    2 ++
+ 1 file changed, 2 insertions(+)
+---
+ lib/test_hmm.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/lib/test_hmm.c b/lib/test_hmm.c
+index 8711af372501..e683ba4c71d8 100644
+--- a/lib/test_hmm.c
++++ b/lib/test_hmm.c
+@@ -245,6 +245,7 @@ static int dmirror_fops_release(struct inode *inode, struct file *filp)
+ 
+ 	mmu_interval_notifier_remove(&dmirror->notifier);
+ 
++	mutex_lock(&mdevice->devmem_lock);
+ 	if (mdevice->devmem_chunks) {
+ 		for (i = 0; i < mdevice->devmem_count; i++) {
+ 			struct dmirror_chunk *devmem =
+@@ -253,6 +254,7 @@ static int dmirror_fops_release(struct inode *inode, struct file *filp)
+ 			dmirror_device_evict_chunk(devmem);
+ 		}
+ 	}
++	mutex_unlock(&mdevice->devmem_lock);
+ 
+ 	xa_destroy(&dmirror->pt);
+ 	kfree(dmirror);
+-- 
+2.47.3
+

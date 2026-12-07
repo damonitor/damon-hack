@@ -1,0 +1,102 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sat, 5 Dec 2026 14:50:00 -0800
+Subject: [PATCH] mm/memory-failure: don't leave a filtered HugeTLB page
+ poisoned
+
+When hwpoison_filter() rejects an error in a HugeTLB page,
+memory_failure() returns -EOPNOTSUPP but leaves the page marked as
+poisoned.
+
+The filter rejects a page when a tester has used the hwpoison-inject
+module's corrupt-filter-* debugfs files to limit a memory failure test to
+one filesystem, one memcg or pages with certain flags, and the page is not
+one of those.  Nothing else registers a filter, so only such tests are
+affected.  Found by reading the code.
+
+Depending on where the error was, the folio stays poisoned, or a tail page
+still has PG_hwpoison set when the folio is later freed to the page
+allocator.  free_pages_prepare() only refuses a PG_hwpoison page at order
+0, so that page goes onto the free lists.  When it is later allocated, a
+kernel with page checking enabled (CONFIG_DEBUG_VM, init_on_alloc,
+init_on_free) quietly discards the allocated block and retries, so the
+memory is lost.  Other kernels hand the page out with PG_hwpoison set.
+
+The filter paths undo hugetlb_update_hwpoison() with
+folio_clear_hugetlb_hwpoison().  That function is for a folio which is
+being freed to the page allocator: it moves PG_hwpoison to the raw error
+pages, and it does nothing if the folio's vmemmap is optimized or
+HPG_raw_hwp_unreliable is set.  Add hugetlb_undo_hwpoison(), which removes
+what hugetlb_update_hwpoison() added, and use it at both places.
+
+A/B testing result: the same hwpoison filter rejected injections into four
+distinct HugeTLB folios on adjacent A and B kernels.  On A, injections
+into the head of both a free and a mapped folio left KPF_HWPOISON set.  On
+B, the head flag was clear after those injections.  Tail injections did
+not leave the head flag set on A, so the observed A failure concerns the
+head cases.
+
+Fixes: 161df60e9e89 ("mm, hwpoison, hugetlb: support saving mechanism of raw error pages")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Miaohe Lin <linmiaohe@huawei.com>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+
+ mm/memory-failure.c |   23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+---
+ mm/memory-failure.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/mm/memory-failure.c b/mm/memory-failure.c
+index bc38993bd0d6..a45e0cfcb9e9 100644
+--- a/mm/memory-failure.c
++++ b/mm/memory-failure.c
+@@ -2003,6 +2003,25 @@ static int hugetlb_update_hwpoison(struct folio *folio, struct page *page)
+ 	return ret;
+ }
+ 
++/*
++ * hwpoison_filter() rejected the error which hugetlb_update_hwpoison() just
++ * recorded.  The folio was not poisoned before that, so clear all of its
++ * HWPoison state.  The error was not counted in num_poisoned_pages.
++ */
++static void hugetlb_undo_hwpoison(struct folio *folio)
++{
++	struct raw_hwp_page *p, *next;
++	struct llist_node *head;
++
++	lockdep_assert_held(&mf_mutex);
++
++	head = llist_del_all(raw_hwp_list_head(folio));
++	llist_for_each_entry_safe(p, next, head, node)
++		kfree(p);
++	folio_clear_hugetlb_raw_hwp_unreliable(folio);
++	folio_clear_hwpoison(folio);
++}
++
+ static unsigned long folio_free_raw_hwp(struct folio *folio, bool move_flag)
+ {
+ 	/*
+@@ -2076,7 +2095,7 @@ static int get_huge_page_for_hwpoison(unsigned long pfn, int flags,
+ 	 * and reuse.
+ 	 */
+ 	if (ret == MF_HUGETLB_FREED && hwpoison_filter(page)) {
+-		folio_clear_hugetlb_hwpoison(folio);
++		hugetlb_undo_hwpoison(folio);
+ 		ret = MF_HUGETLB_FILTERED;
+ 		goto out_unlock;
+ 	}
+@@ -2164,7 +2183,7 @@ static int try_memory_failure_hugetlb(unsigned long pfn, int flags)
+ 	folio_lock(folio);
+ 
+ 	if (hwpoison_filter(p)) {
+-		folio_clear_hugetlb_hwpoison(folio);
++		hugetlb_undo_hwpoison(folio);
+ 		if (migratable_cleared)
+ 			folio_set_hugetlb_migratable(folio);
+ 		folio_unlock(folio);
+-- 
+2.47.3
+

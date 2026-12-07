@@ -1,0 +1,70 @@
+From: Jyun-An Chen <jun930436@gmail.com>
+Date: Sun, 6 Dec 2026 07:07:22 +0800
+Subject: [PATCH] lib/btree: fix btree_remove() of a key 0 that is not in the
+ tree
+
+Patch series "lib/btree: fix two bugs with key 0".
+
+Unused slots in a lib/btree node hold key 0, and inner node keys can
+be lowered to 0, so key 0 is not handled correctly in two places.
+Patch 1 fixes btree_remove() of a key 0 that is not in the tree, which
+drops another entry from the tree and can write in front of the node.
+Patch 2 fixes btree_get_prev() wrapping around below key 0, which makes
+a btree_for_each_safe*() loop never terminate.
+
+The only in-tree user of lib/btree is qla2xxx, and I could not find a
+path there that hits either bug, so this is not known to fix a problem
+that users see today.  Key 0 is a valid key, though, and these fixes
+keep a future user of the library from running into them.
+
+
+This patch (of 2):
+
+Unused slots in a btree node hold key 0 and a NULL value.  When
+btree_remove() is called for key 0 and the tree does not contain it,
+getpos() stops at the first unused slot of the leaf (pos == fill), and
+keycmp() reports a match.  btree_remove_level() then removes that slot:
+nothing is shifted, and clearpair(geo, node, fill - 1) wipes the
+smallest real entry of the leaf, which is dropped from the tree without
+its value being returned to the caller.  If the leaf is the empty root
+node left behind after the last entry was removed, fill is 0 and
+clearpair() writes in front of the node.  If the leaf is full, pos is
+geo->no_pairs and keycmp() reads a value slot as if it were a key.
+
+For example, with keys 1..5 in a btree32, btree_remove() of key 0
+returns NULL, and afterwards btree_lookup() of key 1 returns NULL too.
+
+Treat pos == fill as a miss.
+
+Link: https://lore.kernel.org/20261205230723.96179-1-jun930436@gmail.com
+Link: https://patch.msgid.link/20261205230723.96179-2-jun930436@gmail.com
+Fixes: 5db53f3e80de ("[LogFS] add new flash file system")
+Signed-off-by: Jyun-An Chen <jun930436@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: James Bottomley <james.bottomley@hansenpartnership.com>
+Cc: Martin K. Petersen <mkp@kernel.org>
+Cc: Nilesh Javali <njavali@marvell.com>
+Cc: QLOGIC ML <gr-qlogic-storage-upstream@marvell.com>
+
+ lib/btree.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+---
+ lib/btree.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/lib/btree.c b/lib/btree.c
+index 9c80c0c7bba8..3c2560173c62 100644
+--- a/lib/btree.c
++++ b/lib/btree.c
+@@ -600,7 +600,7 @@ static void *btree_remove_level(struct btree_head *head, struct btree_geo *geo,
+ 	node = find_level(head, geo, key, level);
+ 	pos = getpos(geo, node, key);
+ 	fill = getfill(geo, node, pos);
+-	if ((level == 1) && (keycmp(geo, node, pos, key) != 0))
++	if (level == 1 && (pos == fill || keycmp(geo, node, pos, key) != 0))
+ 		return NULL;
+ 	ret = bval(geo, node, pos);
+ 
+-- 
+2.47.3
+
