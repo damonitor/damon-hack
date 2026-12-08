@@ -27,6 +27,8 @@ only checks CONT_PTE_SIZE alignment there and could map past the end of
 the chunk, so clamp each PTE-level mapping to the remainder of the
 current chunk.
 
+[jiangwen6@xiaomi.com: use an unsigned long page index in the walker]
+  Link: https://patch.msgid.link/20261111030920.1297625-1-jiangwenxiaomi@gmail.com
 Link: https://patch.msgid.link/20261107134953.748622-8-jiangwenxiaomi@gmail.com
 Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
 Signed-off-by: Wen Jiang <jiangwen6@xiaomi.com>
@@ -51,22 +53,24 @@ Cc: Nicholas Piggin <npiggin@gmail.com>
 Cc: Andrew Donnellan <andrew+kernel@donnellan.id.au>
 Cc: Wen Jiang <jiangwenxiaomi@gmail.com>
 
- mm/vmalloc.c |   88 ++++++++++++++++++++++++++++++-------------------
- 1 file changed, 54 insertions(+), 34 deletions(-)
+ mm/vmalloc.c |   98 +++++++++++++++++++++++++++++--------------------
+ 1 file changed, 59 insertions(+), 39 deletions(-)
 ---
- mm/vmalloc.c | 88 ++++++++++++++++++++++++++++++++--------------------
- 1 file changed, 54 insertions(+), 34 deletions(-)
+ mm/vmalloc.c | 98 +++++++++++++++++++++++++++++++---------------------
+ 1 file changed, 59 insertions(+), 39 deletions(-)
 
 diff --git a/mm/vmalloc.c b/mm/vmalloc.c
-index 4ce3675cb566..45dfde9a1c96 100644
+index 4ce3675cb566..e29c7fd9ebf6 100644
 --- a/mm/vmalloc.c
 +++ b/mm/vmalloc.c
-@@ -558,8 +558,11 @@ void vunmap_range(unsigned long addr, unsigned long end)
+@@ -557,9 +557,12 @@ void vunmap_range(unsigned long addr, unsigned long end)
+ }
  
  static int vmap_pages_pte_range(pmd_t *pmd, unsigned long addr,
- 		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
+-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
 -		pgtbl_mod_mask *mask)
-+		pgtbl_mod_mask *mask, unsigned int shift)
++		unsigned long end, pgprot_t prot, struct page **pages,
++		unsigned long *nr, pgtbl_mod_mask *mask, unsigned int shift)
  {
 +	const unsigned long chunk_pages = 1UL << (shift - PAGE_SHIFT);
 +	unsigned long pfn, size, chunk_end;
@@ -91,12 +95,14 @@ index 4ce3675cb566..45dfde9a1c96 100644
  
  	lazy_mmu_mode_disable();
  	*mask |= PGTBL_PTE_MODIFIED;
-@@ -602,60 +609,88 @@ static int vmap_pages_pte_range(pmd_t *pmd, unsigned long addr,
+@@ -601,67 +608,95 @@ static int vmap_pages_pte_range(pmd_t *pmd, unsigned long addr,
+ }
  
  static int vmap_pages_pmd_range(pud_t *pud, unsigned long addr,
- 		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
+-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
 -		pgtbl_mod_mask *mask)
-+		pgtbl_mod_mask *mask, unsigned int shift)
++		unsigned long end, pgprot_t prot, struct page **pages,
++		unsigned long *nr, pgtbl_mod_mask *mask, unsigned int shift)
  {
  	pmd_t *pmd;
  	unsigned long next;
@@ -135,9 +141,10 @@ index 4ce3675cb566..45dfde9a1c96 100644
  }
  
  static int vmap_pages_pud_range(p4d_t *p4d, unsigned long addr,
- 		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
+-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
 -		pgtbl_mod_mask *mask)
-+		pgtbl_mod_mask *mask, unsigned int shift)
++		unsigned long end, pgprot_t prot, struct page **pages,
++		unsigned long *nr, pgtbl_mod_mask *mask, unsigned int shift)
  {
  	pud_t *pud;
  	unsigned long next;
@@ -158,9 +165,10 @@ index 4ce3675cb566..45dfde9a1c96 100644
  }
  
  static int vmap_pages_p4d_range(pgd_t *pgd, unsigned long addr,
- 		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
+-		unsigned long end, pgprot_t prot, struct page **pages, int *nr,
 -		pgtbl_mod_mask *mask)
-+		pgtbl_mod_mask *mask, unsigned int shift)
++		unsigned long end, pgprot_t prot, struct page **pages,
++		unsigned long *nr, pgtbl_mod_mask *mask, unsigned int shift)
  {
  	p4d_t *p4d;
  	unsigned long next;
@@ -191,6 +199,13 @@ index 4ce3675cb566..45dfde9a1c96 100644
  {
  	unsigned long start = addr;
  	pgd_t *pgd;
+ 	unsigned long next;
+ 	int err = 0;
+-	int nr = 0;
++	unsigned long nr = 0;
+ 	pgtbl_mod_mask mask = 0;
+ 
+ 	BUG_ON(addr >= end);
 @@ -670,7 +705,7 @@ static int vmap_small_pages_range_noflush(unsigned long addr, unsigned long end,
  		next = pgd_addr_end(addr, end);
  		if (pgd_bad(*pgd))

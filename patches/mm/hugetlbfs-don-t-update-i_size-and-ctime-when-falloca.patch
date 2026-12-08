@@ -1,0 +1,48 @@
+From: Hongfu Li <lihongfu@kylinos.cn>
+Date: Tue, 8 Dec 2026 12:43:05 +0800
+Subject: [PATCH] hugetlbfs: don't update i_size and ctime when fallocate() is
+ interrupted
+
+hugetlbfs_fallocate() returns -EINTR when a signal arrives, but it only
+breaks out of the allocation loop: the post-loop metadata update still
+runs, so i_size is grown to offset + len and ctime is bumped even though
+that part of the range was never allocated.  Faulting in the unbacked
+range afterwards can fail with SIGBUS under memory pressure while the file
+claims to be allocated.
+
+Take the error path instead, leaving the metadata update to the case where
+the loop ran to completion.
+
+Link: https://patch.msgid.link/20261208-for-fallocate-v1-1-171b44e94598@kylinos.cn
+Fixes: 70c3547e36f5 ("hugetlbfs: add hugetlbfs_fallocate()")
+Signed-off-by: Hongfu Li <lihongfu@kylinos.cn>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Hillf Danton <hillf.zj@alibaba-inc.com>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: <stable@vger.kernel.org>
+
+ fs/hugetlbfs/inode.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+---
+ fs/hugetlbfs/inode.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+index 4a92f31c88e1..0f7f1836bc02 100644
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -784,7 +784,7 @@ static long hugetlbfs_fallocate(struct file *file, int mode, loff_t offset,
+ 		 */
+ 		if (signal_pending(current)) {
+ 			error = -EINTR;
+-			break;
++			goto out;
+ 		}
+ 
+ 		/* addr is the offset within the file (zero based) */
+-- 
+2.47.3
+

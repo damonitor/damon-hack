@@ -1,0 +1,77 @@
+From: Kyuwon Cho <kyuwon.cho@skku.edu>
+Date: Mon, 7 Dec 2026 07:10:48 -0800
+Subject: [PATCH] mm/damon/paddr: prevent address wrap in stat walks
+
+damon_pa_stat() advances its cursor by PAGE_SIZE or the current folio
+size.  If the physical end of a region is near PHYS_ADDR_MAX, either
+addition can wrap the cursor to zero.
+
+Depending on where the wrap makes the loop restart, and on the folio
+states and sizes in the address range, the walk can repeat multiple times.
+In the worst case, it can be infinite.
+
+As a result, kdamond can consume CPU and system resources indefinitely
+while accounting filter statistics.  Users cannot stop it because the
+busy kdamond does not respond to DAMON sysfs input.  Regions ending near
+PHYS_ADDR_MAX are rare in practice, but the consequence is severe.
+
+Calculate the converted end once before the loop and saturate each advance
+at that end.
+
+Link: https://patch.msgid.link/20261207151050.88453-5-sj@kernel.org
+Fixes: c0cb9d91bf29 ("mm/damon/paddr: report filter-passed bytes back for DAMOS_STAT action")
+Signed-off-by: Kyuwon Cho <kyuwon.cho@skku.edu>
+Signed-off-by: SJ Park <sj@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: SJ Park <sj@kernel.org>
+Reviewed-by: SJ Park <sj@kernel.org>
+Cc: Quanmin Yan <yanquanmin1@huawei.com>
+Cc: Aveline Noir <jm5905938@gmail.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/damon/paddr.c |   13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+---
+ mm/damon/paddr.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/mm/damon/paddr.c b/mm/damon/paddr.c
+index 98edc65be0fe..1ef4ed1d86af 100644
+--- a/mm/damon/paddr.c
++++ b/mm/damon/paddr.c
+@@ -402,23 +402,28 @@ static unsigned long damon_pa_stat(struct damon_region *r,
+ 		unsigned long addr_unit, struct damos *s,
+ 		unsigned long *sz_filter_passed)
+ {
+-	phys_addr_t addr;
++	phys_addr_t addr, end;
++	unsigned long size;
+ 	struct folio *folio = NULL;
+ 
+ 	if (!damos_ops_has_filter(s))
+ 		return 0;
+ 
+ 	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
+-	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
++	end = damon_pa_phys_addr(r->ar.end, addr_unit);
++	while (addr < end) {
+ 		folio = damon_get_folio(PHYS_PFN(addr));
+ 		if (damon_pa_invalid_damos_folio(folio, s)) {
+-			addr += PAGE_SIZE;
++			size = PAGE_SIZE;
++			addr = size < end - addr ? addr + size : end;
+ 			continue;
+ 		}
+ 
+ 		if (!damos_pa_filter_out(s, folio))
+ 			*sz_filter_passed += folio_size(folio) / addr_unit;
+-		addr = PFN_PHYS(folio_pfn(folio)) + folio_size(folio);
++		addr = PFN_PHYS(folio_pfn(folio));
++		size = folio_size(folio);
++		addr = size < end - addr ? addr + size : end;
+ 		folio_put(folio);
+ 	}
+ 	s->last_applied = folio;
+-- 
+2.47.3
+
