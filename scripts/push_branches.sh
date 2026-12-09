@@ -47,7 +47,7 @@ git push damon linus/master:refs/heads/master
 git push damon mm/for-next:refs/heads/mm-for-next --force
 git push damon mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
-extra_version=$(git show refs/heads/damon/for-next:Makefile | \
+extra_version=$(git show refs/heads/damon-for-next:Makefile | \
 	grep "EXTRAVERSION = " | awk '{print $3}' | awk -F"-rc" '{print $2}')
 # Starting from rc6, avoid force-push
 if [ "$extra_version" -gt 5 ]
