@@ -1,0 +1,82 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Sat, 5 Dec 2026 11:26:25 +0800
+Subject: [PATCH] powerpc/mm: remove radix-specific vmemmap PMD overrides
+
+PowerPC radix vmemmap population has private implementations of
+vmemmap_set_pmd() and vmemmap_check_pmd() that duplicate the generic
+helpers in mm/sparse-vmemmap.c.
+
+Remove the radix-specific overrides so the common helpers are used
+instead, along with the per-PTE ptesync in
+radix__vmemmap_pte_populate(). Since commit 4edd70ee6a7d
+("mm/sparse-vmemmap: flush_cache_vmap() after hotplugging vmemmap"),
+the generic sparse vmemmap code calls flush_cache_vmap() after vmemmap
+population. On PowerPC, that provides the necessary ptesync.
+
+Link: https://patch.msgid.link/20261205032627.4745-6-songmuchun@bytedance.com
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Chris Down <chris@chrisdown.name>
+Reviewed-by: Lance Yang <lance.yang@linux.dev>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Madhavan Srinivasan <maddy@linux.ibm.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Michael Ellerman <mpe@ellerman.id.au>
+Cc: Ritesh Harjani (IBM) <ritesh.list@gmail.com>
+Cc: Aneesh Kumar K.V <aneesh.kumar@linux.ibm.com>
+Cc: Pavithra <pavrampu@linux.ibm.com>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+
+ arch/powerpc/mm/book3s64/radix_pgtable.c |   26 ---------------------
+ 1 file changed, 26 deletions(-)
+---
+ arch/powerpc/mm/book3s64/radix_pgtable.c | 26 ------------------------
+ 1 file changed, 26 deletions(-)
+
+diff --git a/arch/powerpc/mm/book3s64/radix_pgtable.c b/arch/powerpc/mm/book3s64/radix_pgtable.c
+index 63f369d296b4..f8217de00bff 100644
+--- a/arch/powerpc/mm/book3s64/radix_pgtable.c
++++ b/arch/powerpc/mm/book3s64/radix_pgtable.c
+@@ -978,31 +978,6 @@ int __meminit radix__vmemmap_create_mapping(unsigned long start,
+ 	return 0;
+ }
+ 
+-int __meminit vmemmap_check_pmd(pmd_t *pmdp, int node,
+-				unsigned long addr, unsigned long next)
+-{
+-	int large = pmd_leaf(*pmdp);
+-
+-	if (large)
+-		vmemmap_verify(pmdp_ptep(pmdp), node, addr, next);
+-
+-	return large;
+-}
+-
+-void __meminit vmemmap_set_pmd(pmd_t *pmdp, void *p, int node,
+-			       unsigned long addr, unsigned long next)
+-{
+-	pte_t entry;
+-	pte_t *ptep = pmdp_ptep(pmdp);
+-
+-	VM_BUG_ON(!IS_ALIGNED(addr, PMD_SIZE));
+-	entry = pfn_pte(__pa(p) >> PAGE_SHIFT, PAGE_KERNEL);
+-	set_pte_at(&init_mm, addr, ptep, entry);
+-	asm volatile("ptesync": : :"memory");
+-
+-	vmemmap_verify(ptep, node, addr, next);
+-}
+-
+ static pte_t * __meminit radix__vmemmap_pte_populate(pmd_t *pmdp, unsigned long addr,
+ 						     int node,
+ 						     struct vmem_altmap *altmap,
+@@ -1053,7 +1028,6 @@ static pte_t * __meminit radix__vmemmap_pte_populate(pmd_t *pmdp, unsigned long
+ 		if (reuse)
+ 			entry = pte_wrprotect(entry);
+ 		set_pte_at(&init_mm, addr, pte, entry);
+-		asm volatile("ptesync": : :"memory");
+ 	}
+ 	return pte;
+ }
+-- 
+2.47.3
+
