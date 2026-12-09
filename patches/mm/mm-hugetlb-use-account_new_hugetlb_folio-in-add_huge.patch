@@ -1,0 +1,85 @@
+From: Enze Li <lienze@kylinos.cn>
+Date: Sat, 28 Nov 2026 21:39:54 +0800
+Subject: [PATCH] mm/hugetlb: use account_new_hugetlb_folio() in
+ add_hugetlb_folio()
+
+Every other place that accounts a new huge page already calls
+account_new_hugetlb_folio(), and add_hugetlb_folio() was the odd one out,
+still open-coding the same two increments.  Swap it over.
+
+No functional change intended.
+
+Link: https://patch.msgid.link/20261128133954.87349-1-enze.li@linux.dev
+Signed-off-by: Enze Li <lienze@kylinos.cn>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Muchun Song <muchun.song@linux.dev>
+Reviewed-by: SJ Park <sj@kernel.org>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+
+ mm/hugetlb.c |   32 ++++++++++++++------------------
+ 1 file changed, 14 insertions(+), 18 deletions(-)
+---
+ mm/hugetlb.c | 32 ++++++++++++++------------------
+ 1 file changed, 14 insertions(+), 18 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 18ae12149df4..943a12be87c6 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -1251,6 +1251,19 @@ bool __vma_private_lock(struct vm_area_struct *vma)
+ 		is_vma_resv_set(vma, HPAGE_RESV_OWNER);
+ }
+ 
++static void account_new_hugetlb_folio(struct hstate *h, struct folio *folio)
++{
++	const int nid = folio_nid(folio);
++
++	lockdep_assert_held(&hugetlb_lock);
++	h->nr_huge_pages++;
++	h->nr_huge_pages_node[nid]++;
++	if (folio_test_hugetlb_temporary(folio)) {
++		h->temporary_huge_pages++;
++		h->temporary_huge_pages_node[nid]++;
++	}
++}
++
+ void hugetlb_dup_vma_private(struct vm_area_struct *vma)
+ {
+ 	VM_WARN_ON_ONCE_VMA(!vma_is_hugetlb(vma), vma);
+@@ -1532,8 +1545,7 @@ void add_hugetlb_folio(struct hstate *h, struct folio *folio,
+ 				BIT(HPG_cma)), folio);
+ 
+ 	INIT_LIST_HEAD(&folio->lru);
+-	h->nr_huge_pages++;
+-	h->nr_huge_pages_node[nid]++;
++	account_new_hugetlb_folio(h, folio);
+ 
+ 	if (adjust_surplus) {
+ 		h->surplus_huge_pages++;
+@@ -1902,22 +1914,6 @@ void free_huge_folio(struct folio *folio)
+ 		kfree(spool);
+ }
+ 
+-/*
+- * Must be called with the hugetlb lock held
+- */
+-static void account_new_hugetlb_folio(struct hstate *h, struct folio *folio)
+-{
+-	const int nid = folio_nid(folio);
+-
+-	lockdep_assert_held(&hugetlb_lock);
+-	h->nr_huge_pages++;
+-	h->nr_huge_pages_node[nid]++;
+-	if (folio_test_hugetlb_temporary(folio)) {
+-		h->temporary_huge_pages++;
+-		h->temporary_huge_pages_node[nid]++;
+-	}
+-}
+-
+ void init_new_hugetlb_folio(struct folio *folio)
+ {
+ 	__folio_set_hugetlb(folio);
+-- 
+2.47.3
+

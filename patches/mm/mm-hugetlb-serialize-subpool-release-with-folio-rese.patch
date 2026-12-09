@@ -36,14 +36,14 @@ Cc: Oscar Salvador <osalvador@suse.de>
 Cc: David Hildenbrand <david@kernel.org>
 Cc: Mike Rapoport <rppt@kernel.org>
 
- mm/hugetlb.c |  158 +++++++++++++++++++++++++++++++++----------------
- 1 file changed, 107 insertions(+), 51 deletions(-)
+ mm/hugetlb.c |  168 ++++++++++++++++++++++++++++++++-----------------
+ 1 file changed, 112 insertions(+), 56 deletions(-)
 ---
- mm/hugetlb.c | 158 ++++++++++++++++++++++++++++++++++-----------------
- 1 file changed, 107 insertions(+), 51 deletions(-)
+ mm/hugetlb.c | 170 ++++++++++++++++++++++++++++++++++-----------------
+ 1 file changed, 113 insertions(+), 57 deletions(-)
 
 diff --git a/mm/hugetlb.c b/mm/hugetlb.c
-index c7ae8eee9603..a0f25fbb1a74 100644
+index a5ed7e139e4f..a9d7ba2004fe 100644
 --- a/mm/hugetlb.c
 +++ b/mm/hugetlb.c
 @@ -128,6 +128,9 @@ struct mutex *hugetlb_fault_mutex_table __ro_after_init;
@@ -76,10 +76,10 @@ index c7ae8eee9603..a0f25fbb1a74 100644
  {
  	long ret = delta;
 -	unsigned long flags;
- 
+-
 -	if (!spool)
 -		return delta;
--
+ 
 -	spin_lock_irqsave(&spool->lock, flags);
 +	lockdep_assert_held(&spool->lock);
  
@@ -141,7 +141,7 @@ index c7ae8eee9603..a0f25fbb1a74 100644
  static inline struct hugepage_subpool *subpool_vma(struct vm_area_struct *vma)
  {
  	return subpool_inode(file_inode(vma->vm_file));
-@@ -1771,6 +1806,9 @@ void free_huge_folio(struct folio *folio)
+@@ -1770,6 +1805,9 @@ void free_huge_folio(struct folio *folio)
  	struct hugepage_subpool *spool = hugetlb_folio_subpool(folio);
  	struct folio *surplus_folio = NULL;
  	bool restore_reserve;
@@ -151,7 +151,7 @@ index c7ae8eee9603..a0f25fbb1a74 100644
  	unsigned long flags;
  
  	VM_BUG_ON_FOLIO(folio_ref_count(folio), folio);
-@@ -1791,18 +1829,22 @@ void free_huge_folio(struct folio *folio)
+@@ -1790,18 +1828,22 @@ void free_huge_folio(struct folio *folio)
  	 * reservation, do not call hugepage_subpool_put_pages() as this will
  	 * remove the reserved page from the subpool.
  	 */
@@ -178,7 +178,7 @@ index c7ae8eee9603..a0f25fbb1a74 100644
  	folio_clear_hugetlb_migratable(folio);
  	hugetlb_cgroup_uncharge_folio(hstate_index(h),
  				     pages_per_huge_page(h), folio);
-@@ -1816,37 +1858,44 @@ void free_huge_folio(struct folio *folio)
+@@ -1815,42 +1857,49 @@ void free_huge_folio(struct folio *folio)
  	if (folio_test_hugetlb_temporary(folio)) {
  		remove_hugetlb_folio(h, folio, false);
  		folio_clear_hugetlb_temporary(folio);
@@ -194,6 +194,11 @@ index c7ae8eee9603..a0f25fbb1a74 100644
 -		update_and_free_hugetlb_folio(h, folio, true);
 -		return;
 -	}
+-
+-	mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
+-			    -(long)pages_per_huge_page(h));
+-	arch_clear_hugetlb_flags(folio);
+-	enqueue_hugetlb_folio(h, folio);
 +		list_add(&folio->lru, &page_list);
 +	} else {
 +		mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
@@ -201,17 +206,33 @@ index c7ae8eee9603..a0f25fbb1a74 100644
 +		arch_clear_hugetlb_flags(folio);
 +		enqueue_hugetlb_folio(h, folio);
  
--	mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
--			    -(long)pages_per_huge_page(h));
--	arch_clear_hugetlb_flags(folio);
--	enqueue_hugetlb_folio(h, folio);
+-	/*
+-	 * This is not a surplus folio on this node, but we might have surplus
+-	 * folios on other nodes that are no longer required, as reservations
+-	 * are global and surplus folios are per node. So free another folio
+-	 * instead.
+-	 *
+-	 * Don't do that if this folio cannot be allocated, because it is
+-	 * hwpoisoned or in an isolated pageblock: we would replace a usable
+-	 * free folio by an unusable one.
+-	 */
+-	if (h->surplus_huge_pages && !folio_test_hwpoison(folio) &&
+-	    !is_migrate_isolate_page(&folio->page) &&
+-	    h->free_huge_pages > h->resv_huge_pages)
+-		surplus_folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY],
+-							  /* acct_surplus= */ true);
 +		/*
 +		 * This is not a surplus folio on this node, but we might have
 +		 * surplus folios on other nodes that are no longer required,
 +		 * as reservations are global and surplus folios are per node.
 +		 * So free another folio instead.
++		 *
++		 * Don't do that if this folio cannot be allocated, because it
++		 * is hwpoisoned or in an isolated pageblock: we would replace
++		 * a usable free folio by an unusable one.
 +		 */
-+		if (h->surplus_huge_pages &&
++		if (h->surplus_huge_pages && !folio_test_hwpoison(folio) &&
++		    !is_migrate_isolate_page(&folio->page) &&
 +		    h->free_huge_pages > h->resv_huge_pages)
 +			surplus_folio = remove_pool_hugetlb_folio(h,
 +						&node_states[N_MEMORY],
@@ -219,17 +240,7 @@ index c7ae8eee9603..a0f25fbb1a74 100644
 +		if (surplus_folio)
 +			list_add(&surplus_folio->lru, &page_list);
 +	}
- 
--	/*
--	 * This is not a surplus folio on this node, but we might have surplus
--	 * folios on other nodes that are no longer required, as reservations
--	 * are global and surplus folios are per node. So free another folio
--	 * instead.
--	 */
--	if (h->surplus_huge_pages &&
--	    h->free_huge_pages > h->resv_huge_pages)
--		surplus_folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY],
--							  /* acct_surplus= */ true);
++
 +	if (free_subpool)
 +		collect_unused_surplus_pages(h, spool->min_hpages, &page_list);
  	spin_unlock_irqrestore(&hugetlb_lock, flags);
@@ -246,7 +257,7 @@ index c7ae8eee9603..a0f25fbb1a74 100644
  }
  
  /*
-@@ -2529,26 +2578,18 @@ static int gather_surplus_pages(struct hstate *h, long delta)
+@@ -2533,26 +2582,18 @@ static int gather_surplus_pages(struct hstate *h, long delta)
  	return ret;
  }
  
@@ -277,7 +288,7 @@ index c7ae8eee9603..a0f25fbb1a74 100644
  
  	/*
  	 * Part (or even all) of the reservation could have been backed
-@@ -2570,12 +2611,27 @@ static void return_unused_surplus_pages(struct hstate *h,
+@@ -2574,12 +2615,27 @@ static void return_unused_surplus_pages(struct hstate *h,
  
  		folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY], 1);
  		if (!folio)

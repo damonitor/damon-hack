@@ -1,0 +1,70 @@
+From: Hongfu Li <lihongfu@kylinos.cn>
+Date: Tue, 8 Dec 2026 16:53:54 +0800
+Subject: [PATCH] hugetlbfs: report MF_DELAYED from
+ hugetlbfs_error_remove_folio()
+
+hugetlbfs_error_remove_folio() unconditionally returns 0 while the
+truncation of a hugetlbfs folio is actually deferred: me_huge_page() keeps
+the folio in the page cache and sets extra_pins unconditionally.
+
+Returning 0 makes truncate_error_folio() believe the folio was removed.
+It then calls filemap_release_folio(), which for hugetlb has nothing to
+release and returns success, so it reports MF_RECOVERED.  The memory
+failure is therefore accounted, in the per-node statistics and the kernel
+log, as immediately and completely recovered even though the corrupted
+huge page is still around.
+
+The "return 0" is a leftover from commit 8625147cafaa ("hugetlbfs: don't
+delete error page from pagecache"), which stopped removing the poisoned
+folio from the page cache: keeping it there is what makes a later read()
+fail with -EIO and a later fault deliver SIGBUS, rather than silently
+allocating a fresh folio and hiding the corruption.
+
+hugetlbfs_error_remove_folio() should therefore return MF_DELAYED.
+truncate_error_folio() already has a code path handling this value: since
+commit 9d442b019b0f ("mm: memory_failure: Allow truncate_error_folio to
+return MF_DELAYED"), it checks the callback's return value for MF_DELAYED
+and passes it up unchanged instead of treating it as an error.
+me_huge_page() is written for exactly this situation, keeping the folio in
+the page cache and accounting for its extra pin.
+
+shmem and guest_memfd already report MF_DELAYED from their
+error_remove_folio handlers; hugetlbfs is the remaining one that keeps the
+folio but reports success.
+
+Link: https://patch.msgid.link/20261208-for-truncate_error-v1-1-c9325c3cd376@kylinos.cn
+Signed-off-by: Hongfu Li <lihongfu@kylinos.cn>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+
+ fs/hugetlbfs/inode.c |    6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+---
+ fs/hugetlbfs/inode.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+index 0f7f1836bc02..967e6cc52f48 100644
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -1076,7 +1076,11 @@ static int hugetlbfs_migrate_folio(struct address_space *mapping,
+ static int hugetlbfs_error_remove_folio(struct address_space *mapping,
+ 				struct folio *folio)
+ {
+-	return 0;
++	/*
++	 * The huge page is kept in the page cache and cannot be released
++	 * here; the cleanup is deferred, so report MF_DELAYED.
++	 */
++	return MF_DELAYED;
+ }
+ 
+ /*
+-- 
+2.47.3
+

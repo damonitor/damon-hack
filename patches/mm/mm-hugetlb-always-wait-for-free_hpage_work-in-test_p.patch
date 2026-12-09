@@ -1,0 +1,55 @@
+From: Hongfu Li <lihongfu@kylinos.cn>
+Date: Tue, 8 Dec 2026 21:15:18 +0800
+Subject: [PATCH] mm/hugetlb: always wait for free_hpage_work in
+ test_pages_isolated()
+
+wait_for_freed_hugetlb_folios() skips flush_work(&free_hpage_work) when
+hpage_freelist is empty, but free_hpage_workfn() calls llist_del_all()
+first, which leaves hpage_freelist empty, and only then walks the detached
+chain, restoring the vmemmap and freeing each folio with cond_resched() in
+between.  The list gives no indication that the work is still in progress:
+while the worker is walking the detached chain, hpage_freelist stays empty
+and the folios are neither in the hugetlb pool nor in the buddy allocator.
+
+test_pages_isolated() can therefore run in that window, find
+PageBuddy(page) == false for the folios that are still being freed, and
+fail with a spurious -EBUSY.  cma_alloc() then returns NULL although the
+memory is already free.
+
+Flush unconditionally; flush_work() returns immediately when the work is
+not queued or running.
+
+Link: https://patch.msgid.link/20261208-for-hugetlb-patch2-v1-1-0ef4fe6c7bed@kylinos.cn
+Fixes: 67bab13307c8 ("mm/hugetlb: wait for hugetlb folios to be freed")
+Signed-off-by: Hongfu Li <lihongfu@kylinos.cn>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Ge Yang <yangge1116@126.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/hugetlb.c |    3 ---
+ 1 file changed, 3 deletions(-)
+---
+ mm/hugetlb.c | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index a9d7ba2004fe..1083ba3f342e 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -3062,9 +3062,6 @@ int replace_free_hugepage_folios(unsigned long start_pfn, unsigned long end_pfn)
+ 
+ void wait_for_freed_hugetlb_folios(void)
+ {
+-	if (llist_empty(&hpage_freelist))
+-		return;
+-
+ 	flush_work(&free_hpage_work);
+ }
+ 
+-- 
+2.47.3
+

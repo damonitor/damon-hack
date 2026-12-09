@@ -1,0 +1,166 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Tue, 8 Dec 2026 11:44:30 +0800
+Subject: [PATCH] mm/vmemmap-optimization: track optimization state in shared
+ vmemmap pages
+
+Updating HPG_vmemmap_optimized in __hugetlb_vmemmap_optimize_folio()
+is subtle and counterintuitive.  The flag cannot simply be set after
+optimization succeeds.  When TLB flushing is deferred, accesses can
+continue using the old head page after remapping.  The flag must
+therefore be set before remapping so that it is copied to the
+replacement head page, then cleared if optimization fails.  This
+couples the flag update to vmemmap remapping and TLB behavior.
+
+A separate state transfer is required in gather_bootmem_prealloc_node(),
+which derives the optimization state from section metadata and copies it
+into HPG_vmemmap_optimized before the section state is cleared.  This
+extra action is needed only to keep the two representations synchronized.
+
+Reuse PG_owner_priv_1 in the first struct page slot of each shared
+backing page to record the optimization state, and provide
+folio_test_vmemmap_optimized() as the common query.  This lets consumers
+determine the state from the folio's vmemmap instead of maintaining and
+transferring a separate copy.
+
+Link: https://patch.msgid.link/20261208034431.2106799-4-songmuchun@bytedance.com
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Juergen Gross <jgross@suse.com>
+Cc: Stefano Stabellini <sstabellini@kernel.org>
+Cc: Oleksandr Tyshchenko <oleksandr_tyshchenko@epam.com>
+
+ include/linux/page-flags.h           |    3 +++
+ include/linux/vmemmap-optimization.h |   12 +++++++++++-
+ mm/hugetlb_vmemmap.c                 |   12 ++++++++++--
+ mm/sparse-vmemmap.c                  |    6 ++++++
+ 4 files changed, 30 insertions(+), 3 deletions(-)
+---
+ include/linux/page-flags.h           |  3 +++
+ include/linux/vmemmap-optimization.h | 12 +++++++++++-
+ mm/hugetlb_vmemmap.c                 | 12 ++++++++++--
+ mm/sparse-vmemmap.c                  |  6 ++++++
+ 4 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/page-flags.h b/include/linux/page-flags.h
+index 6133966ba292..de0c8961f0b4 100644
+--- a/include/linux/page-flags.h
++++ b/include/linux/page-flags.h
+@@ -132,6 +132,9 @@ enum pageflags {
+ 	/* Some filesystems */
+ 	PG_checked = PG_owner_priv_1,
+ 
++	/* Set on the first struct page in a shared vmemmap backing page. */
++	PG_vmemmap_optimized = PG_owner_priv_1,
++
+ 	/*
+ 	 * Depending on the way an anonymous folio can be mapped into a page
+ 	 * table (e.g., single PMD/PUD/CONT of the head page vs. PTE-mapped
+diff --git a/include/linux/vmemmap-optimization.h b/include/linux/vmemmap-optimization.h
+index b77a3161419e..8f70c7d9e7d6 100644
+--- a/include/linux/vmemmap-optimization.h
++++ b/include/linux/vmemmap-optimization.h
+@@ -11,8 +11,8 @@
+ 
+ #include <linux/align.h>
+ #include <linux/log2.h>
++#include <linux/mm.h>
+ #include <linux/mmdebug.h>
+-#include <linux/mmzone.h>
+ 
+ /* The number of retained vmemmap pages with HVO enabled. */
+ #define VMEMMAP_OPTIMIZATION_PAGES		1
+@@ -106,4 +106,14 @@ static inline bool vmemmap_optimizable_pfn(unsigned long pfn, unsigned int order
+ 
+ 	return (pfn & (nr_pages - 1)) >= VMEMMAP_OPTIMIZATION_NR_STRUCT_PAGES;
+ }
++
++static inline bool folio_test_vmemmap_optimized(const struct folio *folio)
++{
++	const struct page *page = folio_page(folio, VMEMMAP_OPTIMIZATION_NR_STRUCT_PAGES);
++
++	if (!vmemmap_optimizable_order(folio_order(folio)))
++		return false;
++
++	return test_bit(PG_vmemmap_optimized, &page->flags.f);
++}
+ #endif /* _LINUX_VMEMMAP_OPTIMIZATION_H */
+diff --git a/mm/hugetlb_vmemmap.c b/mm/hugetlb_vmemmap.c
+index 336b1405cd6a..7d43138dd569 100644
+--- a/mm/hugetlb_vmemmap.c
++++ b/mm/hugetlb_vmemmap.c
+@@ -209,6 +209,11 @@ static int alloc_vmemmap_page_list(struct list_head *head,
+ 	return -ENOMEM;
+ }
+ 
++static inline void ClearPageVmemmapOptimized(struct page *page)
++{
++	clear_bit(PG_vmemmap_optimized, &page->flags.f);
++}
++
+ static struct page *vmemmap_dup_page_from_list(const struct page *src,
+ 		struct list_head *vmemmap_pages)
+ {
+@@ -216,6 +221,7 @@ static struct page *vmemmap_dup_page_from_list(const struct page *src,
+ 
+ 	list_del(&dst->lru);
+ 	copy_page(page_address(dst), page_address(src));
++	ClearPageVmemmapOptimized(page_address(dst));
+ 
+ 	/* Ensure updates to @dst page are visible before set_pte_at(). */
+ 	smp_wmb();
+@@ -331,7 +337,8 @@ static int vmemmap_pteify_folio(const struct folio *folio, unsigned long flags)
+  * Note: The caller must hold vmemmap_remap_rwsem. If TLB flushing is deferred,
+  * the lock must remain held until the final TLB flush.
+  *
+- * Return: %0 on success, negative error code otherwise.
++ * Return: %0 on success, with folio_test_vmemmap_optimized(@folio) returning
++ * true once the TLB flush has completed, or a negative error code otherwise.
+  */
+ static int vmemmap_optimize_folio(const struct folio *folio,
+ 		struct list_head *vmemmap_pages, unsigned long flags)
+@@ -382,7 +389,8 @@ static int vmemmap_optimize_folio(const struct folio *folio,
+  * tail page back to distinct backing pages allocated for @folio, while
+  * non-optimizable entries remain unchanged.
+  *
+- * Return: %0 on success, negative error code otherwise.
++ * Return: %0 on success, with folio_test_vmemmap_optimized(@folio) returning
++ * false once the TLB flush has completed, or a negative error code otherwise.
+  */
+ static int vmemmap_restore_folio(const struct folio *folio, unsigned long flags)
+ {
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index 51fa77982ca5..8d3455efbff9 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -189,6 +189,11 @@ static __ref struct page **vmemmap_tails(struct zone *zone)
+ 	return pages;
+ }
+ 
++static inline void SetPageVmemmapOptimized(struct page *page)
++{
++	set_bit(PG_vmemmap_optimized, &page->flags.f);
++}
++
+ struct page __ref *vmemmap_shared_tail_page(unsigned int order, struct zone *zone)
+ {
+ 	const unsigned int idx = order - VMEMMAP_OPTIMIZATION_MIN_ORDER;
+@@ -215,6 +220,7 @@ struct page __ref *vmemmap_shared_tail_page(unsigned int order, struct zone *zon
+ 		memmap_init_page(page, zone_idx(zone), zone_to_nid(zone));
+ 		prep_compound_tail(page, NULL, order);
+ 	}
++	SetPageVmemmapOptimized((struct page *)addr);
+ 
+ 	page = virt_to_page(addr);
+ 	if (cmpxchg(&pages[idx], NULL, page) != NULL) {
+-- 
+2.47.3
+

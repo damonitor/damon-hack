@@ -1,5 +1,5 @@
 From: "David Hildenbrand (Arm)" <david@kernel.org>
-Date: Thu, 3 Dec 2026 12:37:32 +0100
+Date: Tue, 8 Dec 2026 15:50:01 +0100
 Subject: [PATCH] mm/hugetlb: free surplus folios of other nodes on free
 
 Surplus hugetlb folios are accounted per node, but reservations are
@@ -44,9 +44,14 @@ that was bound to that node. But we don't care about that: reservations
 are inherently not NUMA aware, and anybody who needs guarantees on
 specific nodes has to preallocate, like QEMU does, for example.
 
+We don't free a surplus folio of another node if nobody can allocate the
+folio we keep, because it is hwpoisoned or in an isolated pageblock: we
+would replace a usable free folio by an unusable one. Memory failure
+handling and memory offlining could then no longer dissolve it.
+
 This has low urgency.
 
-Link: https://patch.msgid.link/20261203-hugetlb_fixes_2-v2-9-9bbeabb555d2@kernel.org
+Link: https://patch.msgid.link/20261208-hugetlb_fixes_2-v3-9-c58829b0625c@kernel.org
 Fixes: 7893d1d505d5 ("hugetlb: Try to grow hugetlb pool for MAP_PRIVATE mappings")
 Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -110,16 +115,17 @@ Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
 Cc: Gerd Hoffmann <kraxel@redhat.com>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: "Ritesh Harjani (IBM)" <ritesh.list@gmail.com>
 Cc: <stable@vger.kernel.org>
 
- mm/hugetlb.c |   31 +++++++++++++++++++++++++------
- 1 file changed, 25 insertions(+), 6 deletions(-)
+ mm/hugetlb.c |   36 ++++++++++++++++++++++++++++++------
+ 1 file changed, 30 insertions(+), 6 deletions(-)
 ---
- mm/hugetlb.c | 31 +++++++++++++++++++++++++------
- 1 file changed, 25 insertions(+), 6 deletions(-)
+ mm/hugetlb.c | 36 ++++++++++++++++++++++++++++++------
+ 1 file changed, 30 insertions(+), 6 deletions(-)
 
 diff --git a/mm/hugetlb.c b/mm/hugetlb.c
-index 9f754bac4968..7f24bf4ae527 100644
+index 100f34c4e866..e8205ab3c24b 100644
 --- a/mm/hugetlb.c
 +++ b/mm/hugetlb.c
 @@ -142,6 +142,8 @@ static void hugetlb_unmap_range(struct mmu_gather *tlb,
@@ -131,7 +137,7 @@ index 9f754bac4968..7f24bf4ae527 100644
  
  static inline bool subpool_is_free(struct hugepage_subpool *spool)
  {
-@@ -1767,6 +1769,7 @@ void free_huge_folio(struct folio *folio)
+@@ -1766,6 +1768,7 @@ void free_huge_folio(struct folio *folio)
  	struct hstate *h = folio_hstate(folio);
  	int nid = folio_nid(folio);
  	struct hugepage_subpool *spool = hugetlb_folio_subpool(folio);
@@ -139,7 +145,7 @@ index 9f754bac4968..7f24bf4ae527 100644
  	bool restore_reserve;
  	unsigned long flags;
  
-@@ -1815,19 +1818,35 @@ void free_huge_folio(struct folio *folio)
+@@ -1814,19 +1817,40 @@ void free_huge_folio(struct folio *folio)
  		folio_clear_hugetlb_temporary(folio);
  		spin_unlock_irqrestore(&hugetlb_lock, flags);
  		update_and_free_hugetlb_folio(h, folio, true);
@@ -169,8 +175,13 @@ index 9f754bac4968..7f24bf4ae527 100644
 +	 * folios on other nodes that are no longer required, as reservations
 +	 * are global and surplus folios are per node. So free another folio
 +	 * instead.
++	 *
++	 * Don't do that if this folio cannot be allocated, because it is
++	 * hwpoisoned or in an isolated pageblock: we would replace a usable
++	 * free folio by an unusable one.
 +	 */
-+	if (h->surplus_huge_pages &&
++	if (h->surplus_huge_pages && !folio_test_hwpoison(folio) &&
++	    !is_migrate_isolate_page(&folio->page) &&
 +	    h->free_huge_pages > h->resv_huge_pages)
 +		surplus_folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY],
 +							  /* acct_surplus= */ true);

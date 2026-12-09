@@ -1,0 +1,210 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Mon, 7 Dec 2026 20:13:33 +0000
+Subject: [PATCH] mm/vma: fix mk_vma_flags() failing to constant-fold
+
+Patch series "mm/vma: ensure VMA flag operations are constant-folded".
+
+The vma_flags_t helpers are intended to generate the same code as the
+vm_flags_t bitwise operations they replace, that is, operations on
+compile-time constant flags should result in constants in the generated
+code.
+
+Andrii reported [0] that GCC does not do this for mk_vma_flags(), instead
+constructing the flags on the stack at runtime. clang does the same in some
+cases.
+
+Patch 1 fixes this, and patch 2 does the same for every other VMA flag
+helper found to have the same problem, also ensuring that they fold should
+vma_flags_t ever grow beyond a single system word.
+
+Patch 1 has a Fixes tag but intentionally no Cc: stable - the generated
+code is larger and slower than intended but is correct, and there is no
+measured user-visible impact, so this does not meet the bar for stable.
+
+With the series applied:
+
+            | Folds, 1 word | Folds, 2 words | Full build  |      | Boot +
+            | -O2  -Os  DBG | -O2  -Os  DBG  | def  allmod | Size | tests
+============+===============+================+=============+======+========
+x86-64      |  Y    Y    Y  |  Y    Y    Y   |  Y     Y    |  Y   |    Y
+arm64       |  Y    Y    Y  |  Y    Y    Y   |  Y     d    |  Y   |    -
+riscv64     |  Y    Y    Y  |  b    b    b   |  e     -    |  -   |    -
+ppc64le     |  Y    Y    Y  |  Y    Y    Y   |  -     -    |  -   |    -
+s390x       |  Y    Y    Y  |  c    c    c   |  -     -    |  -   |    -
+loongarch64 |  a    Y    a  |  b    b    b   |  -     -    |  -   |    -
+i386        |  Y    -    -  |  Y    -    -   |  Y     -    |  -   |    -
+
+Y = folds / builds clean / tests pass with every compiler tested
+    (GCC >= 11 and clang 23)
+- = not tested
+a = folds, but GCC 15.3 leaves a dead stack store in one case
+b = folds only where inlined into the user
+c = folds, but GCC 13.5 leaves an unused stack frame in some cases
+d = build error in myri10ge only, which also occurs without this series
+e = builds clean, but only nommu_virt_defconfig was built
+
+See patch 2 for details of each.
+
+An x86-64 defconfig vmlinux shrinks by around 5 KB with GCC 16.2 and 8 KB
+with GCC 11.5, with clang and arm64 changing by less than 500 bytes.
+
+
+This patch (of 2):
+
+The intent of the new VMA flags helpers is that they are equivalent to the
+legacy VMA flags interface, i.e. when establishing a constant flag mask,
+that the compiler generate a constant value in the assembly.
+
+This, however, is unfortunately broken in some versions of GCC where
+arch___set_bit() does a memory clobber which can result in generated
+instructions.
+
+Additionally, GCC does not reliably unroll the loop in __mk_vma_flags(),
+which prevents constant-folding regardless of architecture.
+
+clang is also affected, though to a lesser degree, primarily when
+CONFIG_CC_OPTIMIZE_FOR_SIZE is set.
+
+Force both the loop unrolling in __mk_vma_flags() and the use of the
+generic bit setting API in vma_flags_set_flag() to ensure GCC does the
+right thing under these circumstances.
+
+After this patch:
+
+            | Folds         | Full build  |      | Boot +
+            | -O2  -Os  DBG | def  allmod | Size | tests
+============+===============+=============+======+========
+x86-64      |  Y    Y    Y  |  Y     Y    |  Y   |    Y
+arm64       |  Y    Y    Y  |  Y     a    |  Y   |    -
+riscv64     |  Y    Y    Y  |  -     -    |  -   |    -
+ppc64le     |  Y    Y    Y  |  -     -    |  -   |    -
+s390x       |  Y    Y    Y  |  -     -    |  -   |    -
+loongarch64 |  Y    Y    Y  |  -     -    |  -   |    -
+i386        |  Y    -    -  |  Y     -    |  -   |    -
+
+Y = mk_vma_flags()/append_vma_flags() of constant bits folds / builds
+    clean / tests pass with every compiler tested (GCC >= 11 and clang 23)
+- = not tested
+a = build error in myri10ge only (GCC 16.2, the only compiler tried),
+    the same build error occurs without this patch
+
+bloat-o-meter on defconfig vmlinux:
+
+  x86-64, GCC 11.5  -8254 bytes
+  x86-64, GCC 15.3  -4986 bytes
+  x86-64, GCC 16.2  -5106 bytes
+  x86-64, clang 23   -454 bytes
+  arm64, GCC 16.2    +104 bytes
+  arm64, clang 23     +29 bytes
+
+Also update the userland VMA tests to reflect the change.
+
+Link: https://lore.kernel.org/20261207-fix-gcc-vma-flags-folding-v1-0-fe21254695c2@kernel.org
+Link: https://patch.msgid.link/20261207-fix-gcc-vma-flags-folding-v1-1-fe21254695c2@kernel.org
+Link: https://lore.kernel.org/all/CAEf4BzaZCcCUi4Gb7euH=cB1Oqy06hiw7nF5L72VA0fh_HUjHQ@mail.gmail.com/ [0]
+Fixes: 1c628004e0de ("mm: add mk_vma_flags() bitmap flag macro helper")
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: Andrii Nakryiko <andrii.nakryiko@gmail.com>
+Reported-by: Andrii Nakryiko <andrii.nakryiko@gmail.com>
+Closes: https://lore.kernel.org/all/CAEf4BzaZCcCUi4Gb7euH=cB1Oqy06hiw7nF5L72VA0fh_HUjHQ@mail.gmail.com/
+Reviewed-by: Liam R. Howlett (Google) <liam@infradead.org>
+Acked-by: Suren Baghdasaryan <surenb@google.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Paul Walmsley <pjw@kernel.org>
+Cc: Palmer Dabbelt <palmer@dabbelt.com>
+Cc: Albert Ou <aou@eecs.berkeley.edu>
+Cc: Alexandre Ghiti <alex@ghiti.fr>
+Cc: Nathan Chancellor <nathan@kernel.org>
+Cc: Nick Desaulniers <ndesaulniers@google.com>
+Cc: Bill Wendling <morbo@google.com>
+Cc: Justin Stitt <justinstitt@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+
+ include/linux/mm.h                |    6 +++++-
+ tools/testing/vma/include/dup.h   |    5 ++++-
+ tools/testing/vma/include/stubs.h |    3 +++
+ 3 files changed, 12 insertions(+), 2 deletions(-)
+---
+ include/linux/mm.h                | 6 +++++-
+ tools/testing/vma/include/dup.h   | 5 ++++-
+ tools/testing/vma/include/stubs.h | 3 +++
+ 3 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+index abd427c13640..f0c9613525ec 100644
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -31,6 +31,7 @@
+ #include <linux/pgtable.h>
+ #include <linux/kasan.h>
+ #include <linux/memremap.h>
++#include <linux/unroll.h>
+ #include <linux/slab.h>
+ #include <linux/cacheinfo.h>
+ #include <linux/rcuwait.h>
+@@ -1033,7 +1034,8 @@ static __always_inline void vma_flags_set_flag(vma_flags_t *flags,
+ {
+ 	unsigned long *bitmap = flags->__vma_flags;
+ 
+-	__set_bit((__force int)bit, bitmap);
++	/* x86 arch___set_bit() is inline asm, preventing constant-folding. */
++	generic___set_bit((__force int)bit, bitmap);
+ }
+ 
+ static __always_inline vma_flags_t __mk_vma_flags(vma_flags_t flags,
+@@ -1041,6 +1043,8 @@ static __always_inline vma_flags_t __mk_vma_flags(vma_flags_t flags,
+ {
+ 	int i;
+ 
++	/* Unroll so the compiler can constant-fold. */
++	unrolled_full
+ 	for (i = 0; i < count; i++)
+ 		vma_flags_set_flag(&flags, bits[i]);
+ 	return flags;
+diff --git a/tools/testing/vma/include/dup.h b/tools/testing/vma/include/dup.h
+index f9bafe4e2015..08ec490ae950 100644
+--- a/tools/testing/vma/include/dup.h
++++ b/tools/testing/vma/include/dup.h
+@@ -885,7 +885,8 @@ static __always_inline void vma_flags_set_flag(vma_flags_t *flags,
+ {
+ 	unsigned long *bitmap = ACCESS_PRIVATE(flags, __vma_flags);
+ 
+-	__set_bit((__force int)bit, bitmap);
++	/* x86 arch___set_bit() is inline asm, preventing constant-folding. */
++	generic___set_bit((__force int)bit, bitmap);
+ }
+ 
+ /* Use when VMA is not part of the VMA tree and needs no locking */
+@@ -927,6 +928,8 @@ static __always_inline vma_flags_t __mk_vma_flags(vma_flags_t flags,
+ {
+ 	int i;
+ 
++	/* Unroll so the compiler can constant-fold. */
++	unrolled_full
+ 	for (i = 0; i < count; i++)
+ 		vma_flags_set_flag(&flags, bits[i]);
+ 	return flags;
+diff --git a/tools/testing/vma/include/stubs.h b/tools/testing/vma/include/stubs.h
+index 9f5b8e996abf..49014cb548b8 100644
+--- a/tools/testing/vma/include/stubs.h
++++ b/tools/testing/vma/include/stubs.h
+@@ -31,6 +31,9 @@ struct unmap_desc;
+ 
+ #define data_race(expr) expr
+ 
++#define unrolled_full
++#define generic___set_bit ___set_bit
++
+ #define ASSERT_EXCLUSIVE_WRITER(x)
+ 
+ struct vm_userfaultfd_ctx {};
+-- 
+2.47.3
+

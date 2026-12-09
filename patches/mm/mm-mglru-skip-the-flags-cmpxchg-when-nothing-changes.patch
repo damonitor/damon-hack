@@ -1,5 +1,5 @@
 From: Ridong Chen <chenridong@xiaomi.com>
-Date: Fri, 4 Dec 2026 01:02:37 +0800
+Date: Wed, 9 Dec 2026 04:24:36 +0800
 Subject: [PATCH] mm/mglru: skip the flags cmpxchg when nothing changes
 
 folio_update_gen() and folio_set_lru_refs() always end with a
@@ -28,9 +28,10 @@ folio_set_lru_refs() can likewise clear a refs increment that raced with
 it. Breaking out keeps the newer state.
 
 No caller relies on the full barrier that the locked instruction
-implied on the skipped path: the eviction and isolation callers run
-under the LRU lock, and the others (page table walks,
-folio_mark_accessed(), lru_gen_clear_refs()) only care about the
+implied on the skipped path: the isolation path runs under the LRU
+lock, and the eviction putback, the page table walk and migration each
+own the folio or pin it via the page table lock or its migration lock.
+folio_mark_accessed() and lru_gen_clear_refs() only care about the
 resulting flags value, which is already in place. Note that
 lru_gen_inc_refs() already returns without any atomic when refs is at
 LRU_REFS_MAX and the folio is in the workingset.
@@ -54,7 +55,7 @@ the walk_update_folio() samples to the lock cmpxchg in the inlined
 folio_update_gen() in this test.
 
 [kasong@tencent.com: adapted and rebased for the series]
-Link: https://patch.msgid.link/20261204-mglru-fg-v8-6-64f81c876c15@tencent.com
+Link: https://patch.msgid.link/20261209-mglru-fg-v9-6-9a20fce0c70d@tencent.com
 Signed-off-by: Ridong Chen <chenridong@xiaomi.com>
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -102,7 +103,7 @@ Cc: Tal Zussman <tz2294@columbia.edu>
 Cc: Kairui Song <ryncsn@gmail.com>
 Cc: Xiang Liu <liuxiang.277@bytedance.com>
 Cc: Ehab Ababneh <ehab.ababneh@intel.com>
-Cc: zhaozhengzhuo <zhaozhengzhuo@uniontech.com>
+Cc: Zhao Zhengzhuo <zhaozhengzhuo@uniontech.com>
 Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
@@ -130,7 +131,7 @@ index 48d617bb04e2..a86f680f1257 100644
  }
  
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 1123d7583c8a..f1bc14403261 100644
+index 7bb32df20b44..c4b55e6f6ce7 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -3337,6 +3337,8 @@ static int folio_update_gen(struct folio *folio, int new_gen, int *type,

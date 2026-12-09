@@ -1,13 +1,14 @@
 From: Kairui Song <kasong@tencent.com>
-Date: Fri, 4 Dec 2026 01:02:36 +0800
+Date: Wed, 9 Dec 2026 04:24:35 +0800
 Subject: [PATCH] mm/mglru: make generation page counters atomic
 
 No feature change, convert them to atomic so we can update them without
-holding the LRU lock. A temporary underflow is fine: readers clamp a
-negative value to zero, and the counters only need to be eventually
-consistent.
+holding the LRU lock. This is a prep for folio_inc_lru_refs(), which
+updates them via lru_gen_update_size() locklessly. A temporary underflow
+is fine: lruvec_gen_size() clamps a negative value to zero, and the
+counters only need to be eventually consistent.
 
-Link: https://patch.msgid.link/20261204-mglru-fg-v8-5-64f81c876c15@tencent.com
+Link: https://patch.msgid.link/20261209-mglru-fg-v9-5-9a20fce0c70d@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Zhao Zhengzhuo <zhaozhengzhuo@uniontech.com>
@@ -63,15 +64,15 @@ Cc: Aveline Noir <jm5905938@gmail.com>
 
  include/linux/mm_inline.h |    6 ++----
  include/linux/mmzone.h    |    2 +-
- mm/vmscan.c               |   26 +++++++++++++-------------
+ mm/vmscan.c               |   25 +++++++++++++------------
  mm/vmscan.h               |    2 +-
- 4 files changed, 17 insertions(+), 19 deletions(-)
+ 4 files changed, 17 insertions(+), 18 deletions(-)
 ---
  include/linux/mm_inline.h |  6 ++----
  include/linux/mmzone.h    |  2 +-
- mm/vmscan.c               | 26 +++++++++++++-------------
+ mm/vmscan.c               | 25 +++++++++++++------------
  mm/vmscan.h               |  2 +-
- 4 files changed, 17 insertions(+), 19 deletions(-)
+ 4 files changed, 17 insertions(+), 18 deletions(-)
 
 diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
 index b68b971d5a25..48d617bb04e2 100644
@@ -92,10 +93,10 @@ index b68b971d5a25..48d617bb04e2 100644
  	/* addition */
  	if (old_gen < 0) {
 diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
-index 6a2ad0cff795..4e85bb520f76 100644
+index c9df9a75e333..8c0a1a2c1d60 100644
 --- a/include/linux/mmzone.h
 +++ b/include/linux/mmzone.h
-@@ -554,7 +554,7 @@ struct lru_gen_folio {
+@@ -556,7 +556,7 @@ struct lru_gen_folio {
  	/* the multi-gen LRU lists, lazily sorted on eviction */
  	struct list_head folios[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
  	/* the multi-gen LRU sizes, eventually consistent */
@@ -105,7 +106,7 @@ index 6a2ad0cff795..4e85bb520f76 100644
  	unsigned long avg_refaulted[ANON_AND_FILE][MAX_NR_TIERS];
  	/* the exponential moving average of evicted+protected */
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 750b9cf96fbe..1123d7583c8a 100644
+index acde45f8e02f..7bb32df20b44 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -3413,8 +3413,7 @@ static void reset_batch_size(struct lru_gen_mm_walk *walk)
@@ -118,11 +119,10 @@ index 750b9cf96fbe..1123d7583c8a 100644
  
  		if (lru_gen_is_active(lruvec, gen))
  			lru += LRU_ACTIVE;
-@@ -4034,11 +4033,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
- 				break;
+@@ -4035,10 +4034,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
  		}
  		flush_lru_batch(head, &batch_end, target_list);
--
+ 
 -		WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
 -			   lrugen->nr_pages[old_gen][type][zone] - delta);
 -		WRITE_ONCE(lrugen->nr_pages[target_gen][type][zone],
@@ -132,7 +132,7 @@ index 750b9cf96fbe..1123d7583c8a 100644
  		if (!remaining)
  			return false;
  	}
-@@ -4156,8 +4152,8 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
+@@ -4156,8 +4153,8 @@ static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness
  	for (type = 0; type < ANON_AND_FILE; type++) {
  		for (zone = 0; zone < MAX_NR_ZONES; zone++) {
  			enum lru_list lru = type * LRU_INACTIVE_FILE;
@@ -143,7 +143,7 @@ index 750b9cf96fbe..1123d7583c8a 100644
  
  			if (!delta)
  				continue;
-@@ -4693,8 +4689,13 @@ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec
+@@ -4693,8 +4690,13 @@ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec
  	child_lrugen = &child_lruvec->lrugen;
  	parent_lrugen = &parent_lruvec->lrugen;
  
@@ -155,12 +155,12 @@ index 750b9cf96fbe..1123d7583c8a 100644
  	for (gen = 0; gen < MAX_NR_GENS; gen++) {
 -		long nr_pages = child_lrugen->nr_pages[gen][type][zone];
 +		long nr_pages = atomic_long_read(&child_lrugen->nr_pages[gen][type][zone]);
- 		int child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
- 		int parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
+ 		int child_lru_active, parent_lru_active;
  
-@@ -4702,9 +4703,8 @@ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec
- 		list_splice_tail_init(&child_lrugen->folios[gen][type][zone],
- 				      &parent_lrugen->folios[gen][type][zone]);
+ 		/* Assuming that child pages are colder than parent pages */
+@@ -4708,9 +4710,8 @@ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec
+ 		child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
+ 		parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
  
 -		WRITE_ONCE(child_lrugen->nr_pages[gen][type][zone], 0);
 -		WRITE_ONCE(parent_lrugen->nr_pages[gen][type][zone],

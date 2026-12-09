@@ -1,0 +1,133 @@
+From: "Harry Yoo (Meta)" <harry@kernel.org>
+Date: Tue, 8 Dec 2026 11:14:27 +0000
+Subject: [PATCH] mm: memcg: always move nr_pages on reparenting for all zones
+
+When a memcg is dying, commit de4660898b7a ("mm: mglru: fix stale batch
+updates after memcg reparenting") made the MGLRU page table walker apply
+its deltas to the first non-dying memcg to make sure they are not lost on
+a child memcg whose memory might have been reparented already.
+
+This implies that the parent of a dying memcg may have inconsistent
+lrugen->nr_pages[] until the child is reparented.  The deltas are applied
+to the parent first, and then the child's folios and nr_pages[] are moved
+to the parent at memcg offlining, so the stats become consistent again.
+
+However, if either 1) MGLRU is turned off or 2) all memory of a zone is
+offlined while the child memcg waits for offlining with its deltas already
+applied to the parent, nr_pages[] stay inconsistent and will never
+recover.  This also leads to inconsistent Active/Inactive LRU stats.
+
+This shows up as a warning in lru_gen_exit_memcg() when freeing the child
+(it triggers even when MGLRU is off) due to a non-zero value in
+lrugen->nr_pages[]:
+
+  WARNING: mm/vmscan.c:6223 at lru_gen_exit_memcg+0x2e3/0x3c0, CPU#2: kworker/2:0/32
+  Workqueue: cgroup_free css_free_rwork_fn
+  RIP: 0010:lru_gen_exit_memcg+0x2e3/0x3c0
+  Call Trace:
+   <TASK>
+   mem_cgroup_css_free+0xc0/0x190
+   css_free_rwork_fn+0x121/0xfa0
+   process_one_work+0x98b/0x18b0
+   worker_thread+0x4e6/0xdb0
+   kthread+0x314/0x3f0
+   ret_from_fork+0x5dc/0x770
+
+Fix this by 1) calling lru_gen_reparent_memcg() even when MGLRU is
+turned off, and by 2) walking all zones as pointed out by Sashiko [1].
+
+When MGLRU is off, its folio lists are already empty and only
+nr_pages[] and the active/inactive LRU stats are affected. This adds
+a slight overhead in the reparenting path when MGLRU is
+disabled at runtime. But let's fix the correctness problem and avoid
+optimizing it prematurely with additional complexity.
+
+Skip gens with zero nr_pages[] but only after splicing the list, as
+it may still hold folios of another generation. Document that as well
+as it is not immediately obvious.
+
+Link: https://patch.msgid.link/20261208-mglru-reparent-fix-v3-1-d0de7818ba38@kernel.org
+Link: https://lore.kernel.org/linux-mm/sashiko-outbox-253315@kernel.org [1]
+Fixes: de4660898b7a ("mm: mglru: fix stale batch updates after memcg reparenting")
+Signed-off-by: Harry Yoo (Meta) <harry@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Qi Zheng <qi.zheng@linux.dev>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Chris Down <chris@chrisdown.name>
+Cc: <stable@vger.kernel.org>
+
+ mm/memcontrol.c |    2 ++
+ mm/vmscan.c     |   13 ++++++++++---
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+---
+ mm/memcontrol.c |  2 ++
+ mm/vmscan.c     | 13 ++++++++++---
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index b3a581ffd666..18582b3c674e 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -312,6 +312,8 @@ static void memcg_reparent_objcgs(struct mem_cgroup *memcg)
+ 			lru_gen_reparent_memcg(memcg, parent, nid);
+ 		} else {
+ 			lru_reparent_memcg(memcg, parent, nid);
++			/* MGLRU may have left nr_pages[] behind */
++			lru_gen_reparent_memcg(memcg, parent, nid);
+ 		}
+ 
+ 		objcg = __memcg_reparent_objcgs(memcg, parent, nid);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 750b9cf96fbe..acde45f8e02f 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4695,13 +4695,19 @@ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec
+ 
+ 	for (gen = 0; gen < MAX_NR_GENS; gen++) {
+ 		long nr_pages = child_lrugen->nr_pages[gen][type][zone];
+-		int child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
+-		int parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
++		int child_lru_active, parent_lru_active;
+ 
+ 		/* Assuming that child pages are colder than parent pages */
+ 		list_splice_tail_init(&child_lrugen->folios[gen][type][zone],
+ 				      &parent_lrugen->folios[gen][type][zone]);
+ 
++		/* nr_pages can be 0 while the list holds folios of another gen */
++		if (!nr_pages)
++			continue;
++
++		child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
++		parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
++
+ 		WRITE_ONCE(child_lrugen->nr_pages[gen][type][zone], 0);
+ 		WRITE_ONCE(parent_lrugen->nr_pages[gen][type][zone],
+ 			   parent_lrugen->nr_pages[gen][type][zone] + nr_pages);
+@@ -4723,7 +4729,8 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
+ 	child_lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
+ 	parent_lruvec = mem_cgroup_lruvec(parent, NODE_DATA(nid));
+ 
+-	for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1)
++	/* Walk all zones as unmanaged zones may still have nonzero nr_pages[] */
++	for (zid = 0; zid < MAX_NR_ZONES; zid++)
+ 		for (type = 0; type < ANON_AND_FILE; type++)
+ 			__lru_gen_reparent_memcg(child_lruvec, parent_lruvec, zid, type);
+ 
+-- 
+2.47.3
+

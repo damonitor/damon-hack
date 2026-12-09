@@ -1,0 +1,75 @@
+From: James Kim <james010kim@gmail.com>
+Date: Mon, 7 Dec 2026 18:00:27 +0900
+Subject: [PATCH] rapidio: mport_cdev: fix use-after-free on repeated
+ RIO_FREE_DMA
+
+rio_mport_free_dma() drops the owner's reference on a DMA mapping but,
+unlike rio_mport_obw_free() and rio_mport_inbound_free(), leaves map->filp
+set.
+
+The initial reference taken by kref_init() belongs to the file that
+created the mapping, and map->filp is the only record that this reference
+is still held.  When something else also holds a reference (a vma set up
+by mmap(), or a DMA transfer that is still in flight), the mapping
+survives the first RIO_FREE_DMA, stays on md->mappings and still matches
+the caller's filp.  A second RIO_FREE_DMA on the same handle then drops a
+reference the caller does not own:
+
+  RIO_ALLOC_DMA    kref_init()                      ref = 1
+  mmap()           mport_mm_open() -> kref_get()    ref = 2
+  RIO_FREE_DMA     kref_put()                       ref = 1
+  RIO_FREE_DMA     kref_put()                       ref = 0
+                     mport_release_mapping()
+                       dma_free_coherent()
+                       kfree(map)
+  munmap()         mport_mm_close()
+                     map->md                        <-- use-after-free
+
+The coherent buffer is released while it is still mapped into the process,
+and mport_mm_close() later reads map->md and drops map->ref on the freed
+object.  With a DMA transfer holding the extra reference, the same happens
+in dma_req_free().
+
+Fix this by clearing map->filp before dropping the owner's reference, as
+the outbound and inbound free paths already do.  A repeated RIO_FREE_DMA
+then no longer matches and returns -EFAULT, and mport_cdev_release() skips
+mappings whose owner reference is already gone.
+
+The bug is reachable from userspace via the RapidIO mport character
+device interface.
+
+This was reported as a pre-existing issue by the Sashiko AI review of
+the dma_req_free() fix [1].
+
+Link: https://patch.msgid.link/20261207090027.619224-1-james010kim@gmail.com
+Link: https://lore.kernel.org/20260723235220.588424-1-james010kim@gmail.com [1]
+Fixes: e8de370188d0 ("rapidio: add mport char device driver")
+Signed-off-by: James Kim <james010kim@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Matt Porter <mporter@kernel.crashing.org>
+Cc: Alexandre Bounine <alex.bou9@gmail.com>
+Cc: Dan Carpenter <error27@gmail.com>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: <stable@vger.kernel.org>
+
+ drivers/rapidio/devices/rio_mport_cdev.c |    1 +
+ 1 file changed, 1 insertion(+)
+---
+ drivers/rapidio/devices/rio_mport_cdev.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/rapidio/devices/rio_mport_cdev.c b/drivers/rapidio/devices/rio_mport_cdev.c
+index 585e3f9ff29c..9a7eec12a259 100644
+--- a/drivers/rapidio/devices/rio_mport_cdev.c
++++ b/drivers/rapidio/devices/rio_mport_cdev.c
+@@ -1139,6 +1139,7 @@ static int rio_mport_free_dma(struct file *filp, void __user *arg)
+ 	list_for_each_entry_safe(map, _map, &md->mappings, node) {
+ 		if (map->dir == MAP_DMA && map->phys_addr == handle &&
+ 		    map->filp == filp) {
++			map->filp = NULL;
+ 			kref_put(&map->ref, mport_release_mapping);
+ 			ret = 0;
+ 			break;
+-- 
+2.47.3
+

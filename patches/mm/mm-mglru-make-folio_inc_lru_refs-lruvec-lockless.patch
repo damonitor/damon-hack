@@ -1,5 +1,5 @@
 From: Kairui Song <kasong@tencent.com>
-Date: Fri, 4 Dec 2026 01:02:50 +0800
+Date: Wed, 9 Dec 2026 04:24:49 +0800
 Subject: [PATCH] mm/mglru: make folio_inc_lru_refs lruvec lockless
 
 The lruvec spinlock in folio_inc_lru_refs was only taken to keep
@@ -32,7 +32,7 @@ implies gen >= 0, and lru_gen_update_size() needs no explicit guard.
 The active/inactive ABI update keeps its gen >= 0 check because an
 off-LRU folio has no lruvec to update.
 
-Link: https://patch.msgid.link/20261204-mglru-fg-v8-19-64f81c876c15@tencent.com
+Link: https://patch.msgid.link/20261209-mglru-fg-v9-19-9a20fce0c70d@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Andrew Morton <akpm@linux-foundation.org>
@@ -78,7 +78,7 @@ Cc: Tal Zussman <tz2294@columbia.edu>
 Cc: Kairui Song <ryncsn@gmail.com>
 Cc: Xiang Liu <liuxiang.277@bytedance.com>
 Cc: Ehab Ababneh <ehab.ababneh@intel.com>
-Cc: zhaozhengzhuo <zhaozhengzhuo@uniontech.com>
+Cc: Zhao Zhengzhuo <zhaozhengzhuo@uniontech.com>
 Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
@@ -96,7 +96,7 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
  3 files changed, 46 insertions(+), 32 deletions(-)
 
 diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
-index e198456e0607..fcedcb41ff8c 100644
+index a5c68584421c..01cc4da50da9 100644
 --- a/include/linux/mm_inline.h
 +++ b/include/linux/mm_inline.h
 @@ -358,10 +358,9 @@ static inline bool lru_gen_is_old(struct lruvec *lruvec, int type, int gen)
@@ -143,10 +143,10 @@ index e198456e0607..fcedcb41ff8c 100644
  		lru += LRU_ACTIVE;
  	__update_lru_size(lruvec, lru, zone, -delta);
 diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
-index 42afb5375c27..14c58bbd1606 100644
+index ae618ee0c966..d4bb2f6a0b9a 100644
 --- a/include/linux/mmzone.h
 +++ b/include/linux/mmzone.h
-@@ -540,9 +540,10 @@ enum lruvec_flags {
+@@ -542,9 +542,10 @@ enum lruvec_flags {
  #define LRU_TIER_MIN		0U
  #define LRU_TIER_MAX		(MAX_NR_TIERS - 1)
  
@@ -159,14 +159,18 @@ index 42afb5375c27..14c58bbd1606 100644
  #define LRU_REFS_REFERENCED	0x1
  #define LRU_REFS_WORKINGSET	0x2
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index a3770aae092a..1e845c785f6d 100644
+index 68a9bce9f1d6..d8df7c24422d 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -876,38 +876,35 @@ void folio_inc_lru_refs(struct folio *folio, unsigned int flags)
+@@ -876,42 +876,39 @@ void folio_inc_lru_refs(struct folio *folio, unsigned int flags)
  	long nr_pages = folio_nr_pages(folio);
  	struct lru_gen_folio *lrugen;
  	struct lruvec *lruvec = NULL;
 +	bool aged = false;
+ 
+ 	/* The active threshold should be above workingset */
+ 	BUILD_BUG_ON(LRU_REFS_ACTIVATED < LRU_REFS_WORKINGSET);
+ 	BUILD_BUG_ON(LRU_REFS_WORKINGSET <= LRU_REFS_REFERENCED);
  
 +retry:
  	old_flags = READ_ONCE(*folio_flags(folio, 0));
@@ -178,7 +182,7 @@ index a3770aae092a..1e845c785f6d 100644
  		refs = old_refs + 1;
  		gen = old_gen;
 +		file = folio_flags_is_file_lru(&old_flags);
- 		if (old_gen < 0)
+ 		if (old_gen < 0 || (!flags && !old_refs))
  			goto out;
 -		/*
 -		 * Lock the lruvec if the folio is on-list. We are already
@@ -212,7 +216,7 @@ index a3770aae092a..1e845c785f6d 100644
  				gen = max_gen;
  			/* First access only defers eviction of an old generation */
  			else if (lru_gen_is_old(lruvec, file, old_gen))
-@@ -932,20 +929,35 @@ void folio_inc_lru_refs(struct folio *folio, unsigned int flags)
+@@ -936,20 +933,35 @@ void folio_inc_lru_refs(struct folio *folio, unsigned int flags)
  			break;
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  
@@ -258,7 +262,7 @@ index a3770aae092a..1e845c785f6d 100644
  }
  
  /**
-@@ -3595,12 +3607,13 @@ static int __folio_inc_gen(struct lruvec *lruvec, struct folio *folio,
+@@ -3599,12 +3611,13 @@ static int __folio_inc_gen(struct lruvec *lruvec, struct folio *folio,
  /* protect pages selected by the tier PID controller */
  static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen)
  {

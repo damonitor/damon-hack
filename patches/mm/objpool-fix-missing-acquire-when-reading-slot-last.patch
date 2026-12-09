@@ -1,0 +1,80 @@
+From: Gui-Dong Han <hanguidong02@gmail.com>
+Date: Sat, 28 Nov 2026 20:49:22 +0800
+Subject: [PATCH] objpool: fix missing acquire when reading slot->last
+
+__objpool_try_add_slot() writes slot->entries[idx] and publishes it with
+smp_store_release(&slot->last, tail + 1).  __objpool_try_get_slot() checks
+slot->last with plain READ_ONCE() before loading slot->entries[idx].
+
+Because idx is derived from head rather than slot->last, there is no
+address dependency to order the entry load after the slot->last checks.
+On weakly ordered architectures, the entry load can be reordered after
+smp_load_acquire(&slot->head) but before the slot->last checks, reading a
+stale entry from the previous ring cycle:
+
+  // Initially: head == last == k, entries[idx] holds old_obj
+
+  CPU 0                         CPU 1
+  -----                         -----
+  // __objpool_try_add_slot()   // __objpool_try_get_slot()
+                                head = smp_load_acquire(&slot->head);
+                                // reordered before slot->last checks:
+                                obj = READ_ONCE(slot->entries[idx]);
+                                  // reads old_obj
+  WRITE_ONCE(slot->entries[idx], new_obj);
+  smp_store_release(&slot->last, k + 1);
+                                while (head != READ_ONCE(slot->last))
+                                  // sees k + 1
+                                if (READ_ONCE(slot->last) - head - 1
+                                    >= pool->nr_objs)
+                                  // sees k + 1
+                                try_cmpxchg_release(&slot->head,
+                                                    &head, k + 1);
+                                return obj;
+
+CPU 1 then returns old_obj while new_obj is lost.
+
+I reproduced it on ARM64 (Apple M5 Pro via QEMU HVF with -cpu host,
+running Ubuntu 26.04.1 LTS, kernel 7.0.0-43-generic).  Using a 2-CPU
+ping-pong test module (2 pre-allocated objects cycled between CPU 0 push
+and CPU 1 pop, checking whether the popped pointer matches the expected
+object for each round), the unpatched code returned a stale object (2/5
+runs failed within 200M iterations, 3/3 within 1B).  With
+smp_load_acquire(), 1x200M + 2x1B runs all passed.
+
+Use smp_load_acquire(&slot->last) in the range check to pair with
+smp_store_release(&slot->last, ...). The initial loop condition can
+remain READ_ONCE().
+
+Link: https://patch.msgid.link/20261128124922.3900189-1-hanguidong02@gmail.com
+Fixes: b4edb8d2d464 ("lib: objpool added: ring-array based lockless MPMC")
+Signed-off-by: Gui-Dong Han <hanguidong02@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Matt Wu <wuqiang.matt@bytedance.com>
+Cc: Masami Hiramatsu <mhiramat@kernel.org>
+Cc: Jia-Ju Bai <baijiaju1990@gmail.com>
+Cc: Shashank Mohan Jain <jain.sm@gmail.com>
+
+ include/linux/objpool.h |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+---
+ include/linux/objpool.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/objpool.h b/include/linux/objpool.h
+index b713a1fe7521..8350302d6e15 100644
+--- a/include/linux/objpool.h
++++ b/include/linux/objpool.h
+@@ -144,7 +144,8 @@ static inline void *__objpool_try_get_slot(struct objpool_head *pool, int cpu)
+ 		 * that is equivalent to 'last - head - 1 < nr_objs' as
+ 		 * 'last' and 'head' are both unsigned int32
+ 		 */
+-		if (READ_ONCE(slot->last) - head - 1 >= pool->nr_objs) {
++		/* pair with smp_store_release() in __objpool_try_add_slot() */
++		if (smp_load_acquire(&slot->last) - head - 1 >= pool->nr_objs) {
+ 			head = READ_ONCE(slot->head);
+ 			continue;
+ 		}
+-- 
+2.47.3
+

@@ -1,5 +1,5 @@
 From: Kairui Song <kasong@tencent.com>
-Date: Fri, 4 Dec 2026 01:02:39 +0800
+Date: Wed, 9 Dec 2026 04:24:38 +0800
 Subject: [PATCH] mm/mglru: make folio lru referenced times count a generic API
 
 Pure code shuffle, no behavior change.
@@ -17,7 +17,7 @@ lru_set_refs_flags() skips the nonexistent mask bits when
 LRU_REFS_WIDTH collapses to 0, preserving the two independent flags for
 !CONFIG_LRU_GEN builds.
 
-Link: https://patch.msgid.link/20261204-mglru-fg-v8-8-64f81c876c15@tencent.com
+Link: https://patch.msgid.link/20261209-mglru-fg-v9-8-9a20fce0c70d@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Zhao Zhengzhuo <zhaozhengzhuo@uniontech.com>
@@ -71,15 +71,15 @@ Cc: Aveline Noir <jm5905938@gmail.com>
 Cc: Ridong Chen <ridong.chen@linux.dev>
 
  include/linux/mm_inline.h |   55 ++++++++++++++++++------------------
- mm/migrate.c              |    2 -
- 2 files changed, 28 insertions(+), 29 deletions(-)
+ mm/migrate.c              |   10 +++---
+ 2 files changed, 33 insertions(+), 32 deletions(-)
 ---
  include/linux/mm_inline.h | 55 ++++++++++++++++++++-------------------
- mm/migrate.c              |  2 --
- 2 files changed, 28 insertions(+), 29 deletions(-)
+ mm/migrate.c              | 10 +++----
+ 2 files changed, 33 insertions(+), 32 deletions(-)
 
 diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
-index 3cdad5765b58..1749cbddf125 100644
+index 484e821dff29..0f43507fa6d0 100644
 --- a/include/linux/mm_inline.h
 +++ b/include/linux/mm_inline.h
 @@ -206,6 +206,12 @@ static inline int lru_get_gen_flags(unsigned long flags)
@@ -178,15 +178,30 @@ index 3cdad5765b58..1749cbddf125 100644
  
  static __always_inline
 diff --git a/mm/migrate.c b/mm/migrate.c
-index 96b66a272379..f59dd50b3f22 100644
+index 96b66a272379..d033f149d696 100644
 --- a/mm/migrate.c
 +++ b/mm/migrate.c
-@@ -807,8 +807,6 @@ void folio_migrate_flags(struct folio *newfolio, struct folio *folio)
+@@ -797,9 +797,6 @@ void folio_migrate_flags(struct folio *newfolio, struct folio *folio)
+ {
+ 	int cpupid;
+ 
+-	/* Copy the reference state, including PG_referenced */
+-	folio_migrate_lru_refs(newfolio, folio);
+-
+ 	if (folio_test_uptodate(folio))
+ 		folio_mark_uptodate(newfolio);
+ 	if (folio_test_clear_active(folio)) {
+@@ -807,8 +804,11 @@ void folio_migrate_flags(struct folio *newfolio, struct folio *folio)
  		folio_set_active(newfolio);
  	} else if (folio_test_clear_unevictable(folio))
  		folio_set_unevictable(newfolio);
 -	if (folio_test_workingset(folio))
 -		folio_set_workingset(newfolio);
++	/*
++	 * Copy the reference state, including PG_referenced and PG_workingset,
++	 * after folio_mark_uptodate() to reduce false stall workingset reading.
++	 */
++	folio_migrate_lru_refs(newfolio, folio);
  	if (folio_test_checked(folio))
  		folio_set_checked(newfolio);
  	/*

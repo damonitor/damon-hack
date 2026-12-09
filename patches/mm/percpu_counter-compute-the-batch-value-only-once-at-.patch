@@ -1,0 +1,60 @@
+From: Saurabh Sengar <ssengar@linux.microsoft.com>
+Date: Mon, 7 Dec 2026 11:13:09 -0800
+Subject: [PATCH] percpu_counter: compute the batch value only once at boot
+
+percpu_counter_startup() sets up a hotplug state whose startup callback
+recomputes percpu_counter_batch from the number of online CPUs. Setting
+up the state runs the callback in the hotplug thread of each online CPU
+in turn. Every run stores the same value, but going through all the
+CPUs one after the other takes about 40 ms in a VM with 640 vCPUs.
+
+The callback doesn't depend on the CPU it's invoked for, so compute the
+batch value once and set up the state without invoking the callback.
+Hold the CPU hotplug lock across both, so that no CPU can come online
+in between without the batch value being updated.
+
+In the same VM, percpu_counter_startup() then takes less than 1 ms.
+
+Link: https://patch.msgid.link/20261207191309.625624-1-ssengar@linux.microsoft.com
+Signed-off-by: Saurabh Sengar <ssengar@linux.microsoft.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Srivatsa S. Bhat (Microsoft) <srivatsa@csail.mit.edu>
+Cc: Dennis Zhou <dennis@kernel.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christoph Lameter <cl@gentwo.org>
+Cc: <ssengar@microsoft.com>
+Cc: <jork.loeser@microsoft.com>
+
+ lib/percpu_counter.c |   12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+---
+ lib/percpu_counter.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/lib/percpu_counter.c b/lib/percpu_counter.c
+index 87b261b87b0b..1b02ecf336c9 100644
+--- a/lib/percpu_counter.c
++++ b/lib/percpu_counter.c
+@@ -401,8 +401,16 @@ static int __init percpu_counter_startup(void)
+ {
+ 	int ret;
+ 
+-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "lib/percpu_cnt:online",
+-				compute_batch_value, NULL);
++	/*
++	 * compute_batch_value() doesn't depend on the CPU it's invoked for,
++	 * so call it once instead of on each online CPU.
++	 */
++	cpus_read_lock();
++	compute_batch_value(0);
++	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN,
++						   "lib/percpu_cnt:online",
++						   compute_batch_value, NULL);
++	cpus_read_unlock();
+ 	WARN_ON(ret < 0);
+ 	ret = cpuhp_setup_state_nocalls(CPUHP_PERCPU_CNT_DEAD,
+ 					"lib/percpu_cnt:dead", NULL,
+-- 
+2.47.3
+

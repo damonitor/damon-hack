@@ -1,0 +1,104 @@
+From: Ridong Chen <chenridong@xiaomi.com>
+Date: Mon, 7 Dec 2026 15:13:21 +0800
+Subject: [PATCH] mm/mglru: prefetch the previous folio in scan_folios()
+
+isolate_lru_folios() and inc_min_seq() prefetch the next folio on the list
+while walking it, but scan_folios() does not.  scan_folios() runs under
+the lruvec lock, so the cache miss on each folio's flags and lru fields is
+paid while the lock is held.
+
+Prefetch the next folio, like isolate_lru_folios() does.  scan_folios()
+takes folios from the tail, so the next one is the previous entry on the
+list.
+
+When many tasks reclaim from the same memcg, they serialize on the lruvec
+lock, so shortening the critical section also shortens the wait of the
+other reclaimers.  That is why the gain grows with the number of threads.
+
+Test: random 4K pread() on files 3x the memcg limit, one thread per CPU,
+all threads in one memcg, base and patched interleaved in one boot.
+
+On an arm64 tablet with 8 CPUs, reads per second per thread (5 rounds):
+
+  threads    base     prefetch
+     1     180688      +1.5%
+     2     189663      +2.0%
+     4     181787      +3.2%
+     6     168018      +3.8%
+     8     146523      +6.1%
+
+On x86 (i7-13700HX), 3 rounds:
+
+1. Single thread, toplev:
+
+                  base    prefetch
+  Memory_Bound    37.0%   35.8%
+    DRAM_Bound    14.1%   13.6%
+
+The difference is within noise. perf stat shows the prefetch does cut
+misses, per 1000 reads:
+
+                      base      prefetch
+  L2 miss loads        9621       9151    -4.9%
+  L3 miss loads        3512       3201    -8.8%
+  stalls_l2_miss    1005849     949796    -5.6%
+  stalls_l3_miss     721517     671991    -6.9%
+  cycles            5171345    5155932    -0.3%
+
+The saved cycles are only about 1% of the total, so single-thread
+throughput doesn't change.
+
+2. Multiple threads, perf lock contention on the lruvec lock:
+
+  threads   avg wait            max wait
+     8      17.7 -> 15.7us      76 ->  68us
+    16      52.0 -> 39.5us     200 -> 163us
+    24     116.4 -> 87.9us     332 -> 252us
+
+The number of contentions stays about the same, but each wait gets
+shorter, so the gain comes from the lock being held for less time.
+
+3. Throughput:
+
+  threads     1      8      16      24
+            +0.6%  +1.9%  +8.4%  +15.5%
+
+Link: https://patch.msgid.link/20261207071321.3788560-1-ridong.chen@linux.dev
+Signed-off-by: Ridong Chen <chenridong@xiaomi.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Baoquan He <baoquan.he@linux.dev>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+
+ mm/vmscan.c |    2 ++
+ 1 file changed, 2 insertions(+)
+---
+ mm/vmscan.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index bdbe47b206ca..5f95176f7969 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -5156,6 +5156,8 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 			struct folio *folio = lru_to_folio(head);
+ 			int delta = folio_nr_pages(folio);
+ 
++			prefetchw_prev_lru_folio(folio, head);
++
+ 			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
+ 			VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
+ 			VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
+-- 
+2.47.3
+

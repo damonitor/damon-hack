@@ -1,0 +1,138 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Tue, 8 Dec 2026 11:44:28 +0800
+Subject: [PATCH] mm: move MAX_FOLIO_VMEMMAP_ALIGN to mmzone.h
+
+Patch series "mm: Track vmemmap optimization state in shared backing
+pages", v4.
+
+Folio-based vmemmap optimization currently requires HugeTLB to maintain
+HPG_vmemmap_optimized separately from the vmemmap mapping.  The runtime
+update is counterintuitive: when TLB flushing is deferred, the flag must
+be set before remapping so that it is copied to the replacement head
+page, then cleared if optimization fails.  Boot-time HugeTLB setup also
+needs an explicit transfer from section metadata into the flag.
+
+The same representation is useful to future shared-vmemmap users [1].
+The FS-DAX prototype currently determines whether a metadata page still
+uses shared backing by looking up its vmemmap PTE and comparing the mapped
+backing page with the shared template.  A future revision can instead
+test the common flag directly through the vmemmap address, avoiding
+page-table identity as the state representation for shared metadata.
+
+Reuse PG_owner_priv_1 in the first struct page slot of each shared
+backing page to record the optimization state, and provide
+folio_test_vmemmap_optimized() as the common query.  This lets consumers
+determine the state from the folio's vmemmap instead of maintaining and
+transferring a separate copy.
+
+Patch 1 moves MAX_FOLIO_VMEMMAP_ALIGN to mmzone.h, which lets
+vmemmap-optimization.h include linux/mm.h.  Patch 2 makes
+xen_page_foreign() reject compound pages, a prerequisite for reusing
+PG_owner_priv_1.  Patch 3 introduces the generic state representation and
+query.  Patch 4 switches HugeTLB to it and removes the private flag and
+its explicit state updates.
+
+
+This patch (of 4):
+
+Mask-encoded compound_info requires every folio's struct page array to be
+naturally aligned to the folio size.  Move MAX_FOLIO_VMEMMAP_ALIGN next to
+MAX_FOLIO_NR_PAGES in mmzone.h and gate it on compound_info_has_mask() to
+express this requirement directly.
+
+LoongArch and RISC-V include vmemmap-optimization.h only for this macro.
+Drop those now-unneeded includes.  This allows vmemmap-optimization.h to
+include linux/mm.h in the next patch without creating a circular include on
+LoongArch.
+
+Link: https://lore.kernel.org/20261208034431.2106799-1-songmuchun@bytedance.com
+Link: https://patch.msgid.link/20261208034431.2106799-2-songmuchun@bytedance.com
+Link: https://lore.kernel.org/20260903122128.12264-4-songmuchun@bytedance.com/ [1]
+Link: https://lore.kernel.org/20261205121205.83068-1-songmuchun@bytedance.com/ [2]
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Juergen Gross <jgross@suse.com>
+Cc: Stefano Stabellini <sstabellini@kernel.org>
+Cc: Oleksandr Tyshchenko <oleksandr_tyshchenko@epam.com>
+
+ arch/loongarch/include/asm/pgtable.h |    1 -
+ arch/riscv/mm/init.c                 |    1 -
+ include/linux/mmzone.h               |    2 ++
+ include/linux/vmemmap-optimization.h |    9 ---------
+ 4 files changed, 2 insertions(+), 11 deletions(-)
+---
+ arch/loongarch/include/asm/pgtable.h | 1 -
+ arch/riscv/mm/init.c                 | 1 -
+ include/linux/mmzone.h               | 2 ++
+ include/linux/vmemmap-optimization.h | 9 ---------
+ 4 files changed, 2 insertions(+), 11 deletions(-)
+
+diff --git a/arch/loongarch/include/asm/pgtable.h b/arch/loongarch/include/asm/pgtable.h
+index f87603135131..cf29a4c8ac59 100644
+--- a/arch/loongarch/include/asm/pgtable.h
++++ b/arch/loongarch/include/asm/pgtable.h
+@@ -72,7 +72,6 @@
+ 
+ #include <linux/mm_types.h>
+ #include <linux/mmzone.h>
+-#include <linux/vmemmap-optimization.h>
+ #include <asm/fixmap.h>
+ #include <asm/sparsemem.h>
+ 
+diff --git a/arch/riscv/mm/init.c b/arch/riscv/mm/init.c
+index ba63d7cd5240..467ddb6601e0 100644
+--- a/arch/riscv/mm/init.c
++++ b/arch/riscv/mm/init.c
+@@ -27,7 +27,6 @@
+ #include <linux/hugetlb.h>
+ #include <linux/kfence.h>
+ #include <linux/execmem.h>
+-#include <linux/vmemmap-optimization.h>
+ 
+ #include <asm/alternative.h>
+ #include <asm/fixmap.h>
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index 6a2ad0cff795..c9df9a75e333 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -95,6 +95,8 @@
+ #endif
+ 
+ #define MAX_FOLIO_NR_PAGES	(1UL << MAX_FOLIO_ORDER)
++#define MAX_FOLIO_VMEMMAP_ALIGN	\
++	(compound_info_has_mask() ? MAX_FOLIO_NR_PAGES * sizeof(struct page) : 0)
+ 
+ enum migratetype {
+ 	MIGRATE_UNMOVABLE,
+diff --git a/include/linux/vmemmap-optimization.h b/include/linux/vmemmap-optimization.h
+index 0ae8a96a0874..b77a3161419e 100644
+--- a/include/linux/vmemmap-optimization.h
++++ b/include/linux/vmemmap-optimization.h
+@@ -14,15 +14,6 @@
+ #include <linux/mmdebug.h>
+ #include <linux/mmzone.h>
+ 
+-/*
+- * HugeTLB Vmemmap Optimization (HVO) requires struct pages of the head page to
+- * be naturally aligned with regard to the folio size.
+- *
+- * HVO which is only active if the size of struct page is a power of 2.
+- */
+-#define MAX_FOLIO_VMEMMAP_ALIGN					\
+-	(vmemmap_optimization_supported() ? MAX_FOLIO_NR_PAGES * sizeof(struct page) : 0)
+-
+ /* The number of retained vmemmap pages with HVO enabled. */
+ #define VMEMMAP_OPTIMIZATION_PAGES		1
+ #define VMEMMAP_OPTIMIZATION_SIZE		(VMEMMAP_OPTIMIZATION_PAGES * PAGE_SIZE)
+-- 
+2.47.3
+

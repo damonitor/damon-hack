@@ -1,0 +1,109 @@
+From: Chris Mason <mason@kernel.org>
+Date: Sun, 29 Nov 2026 17:16:40 +0200
+Subject: [PATCH] mm/execmem: make sure freed memory is removed from busy_areas
+
+When memory is freed to the ROX cache, __execmem_cache_free() adds it to
+free_areas and then removes it from busy_areas by storing NULL over its
+entry.
+
+Even though this replaces a single existing entry, the maple tree may need
+to allocate new nodes, e.g.  when the entry is the last one in its leaf.
+If that allocation fails, the error is ignored and the memory ends up in
+both trees.
+
+When the entire chunk is free, execmem_cache_clean() vfree()s it, but the
+stale entry remains in busy_areas.  If an allocation outside the cache
+later gets an address in that range, execmem_free() mistakes it for cache
+memory.  Usually this leaks the allocation and causes endless CPA warnings
+because the delayed work keeps trying to free it.
+
+It is worse if new text was allocated at the start of the stale range.
+What is left of the stale entry still points there, so the new text
+becomes non-executable.
+
+For example:
+
+	p0 = execmem_alloc(EXECMEM_BPF, SZ_4M);
+
+	/*
+	 * p0 is in both free_areas and busy_areas,
+	 * execmem_cache_clean() frees the chunk
+	 */
+	execmem_free(p0);
+
+	/* new 2M chunk at the same address, p1 == p0 */
+	p1 = execmem_alloc(EXECMEM_MODULE_TEXT, SZ_64K);
+
+	/* plain vmalloc() between p0 + 2M and p0 + 4M */
+	p2 = execmem_alloc(EXECMEM_MODULE_DATA, SZ_64K);
+
+	/*
+	 * finds the stale entry at [p0 + 64K, p0 + 4M) that still points
+	 * to p0, makes p1 non-executable and leaks p2
+	 */
+	execmem_free(p2);
+
+The allocation can only fail when the system is nearly out of memory, so
+this is unlikely to happen in practice.
+
+Preallocate the maple tree nodes before adding the memory to free_areas.
+If this fails, let the delayed work free the memory later, just like for
+any other error.
+
+[rppt@kernel.org: rewrote the changelog and the comment, used goto for error handling]
+Link: https://patch.msgid.link/20261129-fixes-execmem-cache-free-v1-1-66a4c9c99272@kernel.org
+Fixes: 2e45474ab14f ("execmem: add support for cache of large ROX pages")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+
+ mm/execmem.c |   18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+---
+ mm/execmem.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/mm/execmem.c b/mm/execmem.c
+index 349cadd87486..8ea9daa5e02d 100644
+--- a/mm/execmem.c
++++ b/mm/execmem.c
+@@ -343,6 +343,11 @@ static inline void *pending_free_clear(void *ptr)
+ 
+ static int __execmem_cache_free(struct ma_state *mas, void *ptr, gfp_t gfp_mask)
+ {
++	/*
++	 * Use a separate maple state because mas_preallocate() may modify it
++	 * and the callers need mas intact if freeing fails.
++	 */
++	MA_STATE(mas_busy, mas->tree, mas->index, mas->last);
+ 	size_t size = mas_range_len(mas);
+ 	int err;
+ 
+@@ -353,12 +358,21 @@ static int __execmem_cache_free(struct ma_state *mas, void *ptr, gfp_t gfp_mask)
+ 	execmem_fill_trapping_insns(ptr, size);
+ 	execmem_restore_rox(ptr, size);
+ 
+-	err = execmem_cache_add_locked(ptr, size, gfp_mask);
++	err = mas_preallocate(&mas_busy, NULL, gfp_mask);
+ 	if (err)
+ 		return err;
+ 
+-	mas_store_gfp(mas, NULL, gfp_mask);
++	err = execmem_cache_add_locked(ptr, size, gfp_mask);
++	if (err)
++		goto err_destroy_mas_busy;
++
++	mas_store_prealloc(&mas_busy, NULL);
++	mas_pause(mas);
+ 	return 0;
++
++err_destroy_mas_busy:
++	mas_destroy(&mas_busy);
++	return err;
+ }
+ 
+ static void execmem_cache_free_slow(struct work_struct *work);
+-- 
+2.47.3
+
