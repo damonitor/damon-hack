@@ -1,5 +1,5 @@
 From: Phillip Lougher <phillip@squashfs.org.uk>
-Date: Wed, 25 Nov 2026 01:47:33 +0000
+Date: Wed, 9 Dec 2026 23:50:46 +0000
 Subject: [PATCH] Squashfs: don't store large fragment table indexes in memory
 
 When mounting a Squashfs filesystem, the code reads the entire fragment
@@ -18,6 +18,16 @@ This commit uses a 4 page cache if the size of the fragment table
 indexes are 4 pages or larger.  A simple and fast lookup array is
 retained where the total index size is less than 4 pages in size, which
 is the vast majority of Squashfs filesystems.
+
+When a 4 page cache is used, the index table is not fully scanned for
+correctness. This is because there are now sanity checks within the
+code which do the same thing, and the fact that memory is limited to a
+maximum of four pages make it unnecessary.  Previously, the scan of the
+index table was part of the mount time checks to ensure malicious
+alteration of the fragment count within the super-block couldn't on its
+own force the code to make a large memory allocation, because the entire
+index on disk also had to match, which is much more difficult to
+achieve.
 
 Reproducer
 ==========
@@ -78,7 +88,7 @@ rm -rf $DIR
 echo Generated Squashfs filesystem $IMG
 =====================================================================
 
-Link: https://patch.msgid.link/20261125014737.347231-20-phillip@squashfs.org.uk
+Link: https://patch.msgid.link/20261209235049.821595-21-phillip@squashfs.org.uk
 Signed-off-by: Phillip Lougher <phillip@squashfs.org.uk>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 
@@ -97,14 +107,14 @@ Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
  5 files changed, 136 insertions(+), 34 deletions(-)
 
 diff --git a/fs/squashfs/fragment.c b/fs/squashfs/fragment.c
-index 429dbeba9c21..b87ae2e81bc1 100644
+index f3827abd98d9..58c33bf92f99 100644
 --- a/fs/squashfs/fragment.c
 +++ b/fs/squashfs/fragment.c
 @@ -29,26 +29,67 @@
  #include "squashfs_helpers.h"
  #include "squashfs.h"
  
-+s64 squashfs_frag_lookup_start(struct super_block *sb, u32 fragment)
++s64 squashfs_get_fragment_block(struct super_block *sb, u32 fragment)
 +{
 +	struct squashfs_sb_info *msblk = sb->s_fs_info;
 +	s64 start;
@@ -137,7 +147,7 @@ index 429dbeba9c21..b87ae2e81bc1 100644
 +		start = le64_to_cpu(msblk->fragment_index_array[block]);
 +	}
 +
-+	if (start < msblk->fragment_table_start || start >= msblk->fragment_table)
++	if (start < msblk->fragment_blocks_start || start >= msblk->fragment_table)
 +		return -EIO;
 +
 +	return start;
@@ -164,7 +174,7 @@ index 429dbeba9c21..b87ae2e81bc1 100644
 -	offset = squashfs_fragment_index_offset(fragment);
  
 -	start_block = le64_to_cpu(msblk->fragment_index[block]);
-+	start = squashfs_frag_lookup_start(sb, fragment);
++	start = squashfs_get_fragment_block(sb, fragment);
 +	if (start < 0)
 +		return start;
  
@@ -193,11 +203,11 @@ index 429dbeba9c21..b87ae2e81bc1 100644
 +	s32 length = squashfs_fragment_indexes_bytes(fragments);
  
  	/*
- 	 * The computed size of the index table (length bytes) should exactly
-@@ -74,18 +113,36 @@ __le64 *squashfs_read_fragment_index_table(struct super_block *sb,
+ 	 * Sanity check, length bytes should not extend into the next table -
+@@ -75,18 +114,36 @@ __le64 *squashfs_read_fragment_index_table(struct super_block *sb,
  	 */
  	if (fragment_table_start >= next_table ||
- 				length != (next_table - fragment_table_start))
+ 				length > (next_table - fragment_table_start))
 -		return ERR_PTR(-EINVAL);
 +		return -EINVAL;
  
@@ -242,22 +252,22 @@ index 429dbeba9c21..b87ae2e81bc1 100644
 +	return 0;
  }
 diff --git a/fs/squashfs/squashfs.h b/fs/squashfs/squashfs.h
-index 14ccc2776b5c..c4b8ff75ae3c 100644
+index 3b687bf8c12d..f22490f0bea3 100644
 --- a/fs/squashfs/squashfs.h
 +++ b/fs/squashfs/squashfs.h
-@@ -71,8 +71,9 @@ extern s64 squashfs_inode_lookup_start(struct super_block *sb, u32 ino_num);
+@@ -71,8 +71,9 @@ extern s64 squashfs_get_lookup_block(struct super_block *sb, u32 ino_num);
  /* fragment.c */
  extern int squashfs_frag_lookup(struct super_block *sb, unsigned int fragment,
  				u64 *fragment_block, int *fragment_size);
 -extern __le64 *squashfs_read_fragment_index_table(struct super_block *,
 +extern int squashfs_read_fragment_index_table(struct super_block *,
  				u64, u64, unsigned int);
-+extern s64 squashfs_frag_lookup_start(struct super_block *sb, u32 fragment);
++extern s64 squashfs_get_fragment_block(struct super_block *sb, u32 fragment);
  
  /* file.c */
  void squashfs_copy_cache(struct folio *, struct squashfs_cache_entry *,
 diff --git a/fs/squashfs/squashfs_fs_sb.h b/fs/squashfs/squashfs_fs_sb.h
-index d6b5908fff51..77f7085ad2d0 100644
+index a8b7ba44be04..9445a5a4d4a4 100644
 --- a/fs/squashfs/squashfs_fs_sb.h
 +++ b/fs/squashfs/squashfs_fs_sb.h
 @@ -59,7 +59,10 @@ struct squashfs_sb_info {
@@ -277,10 +287,10 @@ index d6b5908fff51..77f7085ad2d0 100644
  	u64					directory_table;
  	u64					directory_table_end;
 +	u64					fragment_table;
-+	u64					fragment_table_start;
++	u64					fragment_blocks_start;
  	u64					xattr_table;
  	u64					lookup_table;
- 	u64					lookup_table_start;
+ 	u64					lookup_blocks_start;
 @@ -85,5 +90,6 @@ struct squashfs_sb_info {
  	const struct squashfs_decompressor_thread_ops *thread_ops;
  	int					max_thread_num;
@@ -289,7 +299,7 @@ index d6b5908fff51..77f7085ad2d0 100644
  };
  #endif
 diff --git a/fs/squashfs/squashfs_helpers.h b/fs/squashfs/squashfs_helpers.h
-index c68ee4afa404..8615228914b9 100644
+index 63ec2ff05074..34f39ba7e9d5 100644
 --- a/fs/squashfs/squashfs_helpers.h
 +++ b/fs/squashfs/squashfs_helpers.h
 @@ -108,11 +108,37 @@ static inline s32 squashfs_fragment_indexes(u32 fragments)
@@ -332,7 +342,7 @@ index c68ee4afa404..8615228914b9 100644
  static inline s64 squashfs_lookup_bytes(u32 inodes)
  {
 diff --git a/fs/squashfs/super.c b/fs/squashfs/super.c
-index 8504939f9a8e..287cbc6ad41c 100644
+index 79e26d6d4808..5f695174bf7e 100644
 --- a/fs/squashfs/super.c
 +++ b/fs/squashfs/super.c
 @@ -185,6 +185,14 @@ static void squashfs_free_inode_table(struct squashfs_sb_info *msblk)
@@ -382,7 +392,7 @@ index 8504939f9a8e..287cbc6ad41c 100644
 +		goto failed_mount;
 +	}
 +
-+	err = squashfs_frag_lookup_start(sb, 0);
++	err = squashfs_get_fragment_block(sb, 0);
 +	if (err < 0) {
  		errorf(fc, "unable to read fragment index table");
 -		err = PTR_ERR(msblk->fragment_index);
@@ -390,7 +400,7 @@ index 8504939f9a8e..287cbc6ad41c 100644
  		goto failed_mount;
  	}
 -	next_table = le64_to_cpu(msblk->fragment_index[0]);
-+	next_table = msblk->fragment_table_start = err;
++	next_table = msblk->fragment_blocks_start = err;
  
  check_directory_table:
  	/* Sanity check directory_table */

@@ -1,5 +1,5 @@
 From: Phillip Lougher <phillip@squashfs.org.uk>
-Date: Wed, 25 Nov 2026 01:47:24 +0000
+Date: Wed, 9 Dec 2026 23:50:37 +0000
 Subject: [PATCH] Squashfs: fix fragment index table length too large exploit
 
 An attacker can manipulate the fragment count and the fragment table
@@ -40,12 +40,8 @@ However, the code should check for validity before allocating a large
 kmalloc() area, because such allocations can cause memory pressure or
 cause the kernel to panic.
 
-This commit checks that fragment_tables_size is not too large, and
+This commit checks that fragment_table_start is not too large, and
 ensures arithmetic overflow does not occur.
-
-It also makes the sanity check more exacting by utilising the fact that
-there should be zero gap between the end of the fragment index table and
-the next table.
 
 Reproducer
 =========
@@ -97,7 +93,7 @@ echo Over-write the fragments count in the superblock
 dd bs=1 seek=16 if=file of=img.sqsh count=4 conv=notrunc status=none
 
 # The fragment table start (start of the index table) in the superblock
-# is at offset 72 bytes.
+# is at offset 80 bytes.
 #
 # Over-write the value with 2^64 - 4 Mbytes little-endian.
 # This value with the index table length will overflow an unsigned
@@ -127,33 +123,27 @@ popd 2>&1 > /dev/null
 rm -rf $DIR
 =================================================================
 
-Link: https://patch.msgid.link/20261125014737.347231-11-phillip@squashfs.org.uk
+Link: https://patch.msgid.link/20261209235049.821595-12-phillip@squashfs.org.uk
 Signed-off-by: Phillip Lougher <phillip@squashfs.org.uk>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 
- fs/squashfs/fragment.c |    8 ++++----
- 1 file changed, 4 insertions(+), 4 deletions(-)
+ fs/squashfs/fragment.c |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
 ---
- fs/squashfs/fragment.c | 8 ++++----
- 1 file changed, 4 insertions(+), 4 deletions(-)
+ fs/squashfs/fragment.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/fs/squashfs/fragment.c b/fs/squashfs/fragment.c
-index e945d045d55e..9f63e5b5c513 100644
+index e945d045d55e..d98bf35f9e23 100644
 --- a/fs/squashfs/fragment.c
 +++ b/fs/squashfs/fragment.c
-@@ -68,11 +68,11 @@ __le64 *squashfs_read_fragment_index_table(struct super_block *sb,
- 	__le64 *table;
- 
- 	/*
--	 * Sanity check, length bytes should not extend into the next table -
--	 * this check also traps instances where fragment_table_start is
--	 * incorrectly larger than the next table start
-+	 * The computed size of the index table (length bytes) should exactly
-+	 * match the table start and end points
+@@ -72,7 +72,8 @@ __le64 *squashfs_read_fragment_index_table(struct super_block *sb,
+ 	 * this check also traps instances where fragment_table_start is
+ 	 * incorrectly larger than the next table start
  	 */
 -	if (fragment_table_start + length > next_table)
 +	if (fragment_table_start >= next_table ||
-+				length != (next_table - fragment_table_start))
++				length > (next_table - fragment_table_start))
  		return ERR_PTR(-EINVAL);
  
  	table = squashfs_read_table(sb, fragment_table_start, length);

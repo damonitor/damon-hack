@@ -1,5 +1,5 @@
 From: Phillip Lougher <phillip@squashfs.org.uk>
-Date: Wed, 25 Nov 2026 01:47:28 +0000
+Date: Wed, 9 Dec 2026 23:50:41 +0000
 Subject: [PATCH] Squashfs: very large files can exceed an int or size_t
 
 Squashfs in many places uses a signed int to store the block number and
@@ -24,10 +24,10 @@ Reproducer
 
 The following reproducer creates a Squashfs filesystem with a 8 TiB +
 4096 byte sparse file.  The filestem is mounted, and the last 4096
-bytes are read from the file.  If the reproducer is successful the
-process will hang.  This is because signed int overflow occurs in
-squashfs_copy_cache() with the result that folio_end_read() is
-not called.
+bytes are read from the file.  On a 64-bit architecture with 4K pages,
+if the reproducer is successful the process will hang.  This is because
+signed int overflow occurs in squashfs_copy_cache() with the result that
+folio_end_read() is not called.
 
 ====================================================================
 #!/bin/bash
@@ -71,7 +71,7 @@ rm -rf $DIR
 exit 0
 ====================================================================
 
-Link: https://patch.msgid.link/20261125014737.347231-15-phillip@squashfs.org.uk
+Link: https://patch.msgid.link/20261209235049.821595-16-phillip@squashfs.org.uk
 Signed-off-by: Phillip Lougher <phillip@squashfs.org.uk>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 
@@ -82,7 +82,7 @@ Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
  1 file changed, 19 insertions(+), 18 deletions(-)
 
 diff --git a/fs/squashfs/file.c b/fs/squashfs/file.c
-index ad6382cd22d3..5c976b20f316 100644
+index d98630cfe303..a050c2da4d6c 100644
 --- a/fs/squashfs/file.c
 +++ b/fs/squashfs/file.c
 @@ -35,6 +35,7 @@
@@ -182,19 +182,19 @@ index ad6382cd22d3..5c976b20f316 100644
 -	int start_index = folio->index & ~mask, end_index = start_index | mask;
 +	s64 i, mask = (1 << (msblk->block_log - PAGE_SHIFT)) - 1;
 +	s64 start_index = folio->index & ~mask, end_index = start_index | mask;
+ 	size_t avail;
  
  	/*
- 	 * Loop copying datablock into pages.  As the datablock likely covers
-@@ -412,7 +413,7 @@ void squashfs_copy_cache(struct folio *folio,
- 		size_t avail = buffer ? min(bytes, PAGE_SIZE) : 0;
- 		bool updated = false;
+@@ -414,7 +415,7 @@ void squashfs_copy_cache(struct folio *folio,
+ 
+ 		avail = min(bytes, PAGE_SIZE);
  
 -		TRACE("bytes %zu, i %d, available_bytes %zu\n", bytes, i, avail);
 +		TRACE("bytes %zu, i %lld, available_bytes %zu\n", bytes, i, avail);
  
  		push_folio = (i == folio->index) ? folio :
  			__filemap_get_folio(mapping, i,
-@@ -464,8 +465,8 @@ static int squashfs_read_folio(struct file *file, struct folio *folio)
+@@ -466,8 +467,8 @@ static int squashfs_read_folio(struct file *file, struct folio *folio)
  {
  	struct inode *inode = folio->mapping->host;
  	struct squashfs_sb_info *msblk = inode->i_sb->s_fs_info;
@@ -205,7 +205,7 @@ index ad6382cd22d3..5c976b20f316 100644
  	int expected = index == file_end ?
  			(i_size_read(inode) & (msblk->block_size - 1)) :
  			 msblk->block_size;
-@@ -576,15 +577,15 @@ static void squashfs_readahead(struct readahead_control *ractl)
+@@ -578,15 +579,15 @@ static void squashfs_readahead(struct readahead_control *ractl)
  {
  	struct inode *inode = ractl->mapping->host;
  	struct squashfs_sb_info *msblk = inode->i_sb->s_fs_info;

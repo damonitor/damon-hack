@@ -1,11 +1,11 @@
 From: Phillip Lougher <phillip@squashfs.org.uk>
-Date: Wed, 25 Nov 2026 01:47:29 +0000
+Date: Wed, 9 Dec 2026 23:50:42 +0000
 Subject: [PATCH] Squashfs: add more sanity checking to squashfs_block_size()
 
-Squashfs_block_size() sanity checks the data and fragment block size
+Squashfs_block_size() sanity checks the data and fragment block sizes
 read from disk.  However, it doesn't do all the sanity checking that
-it could do.  This means detectably invalid block sizes are passed
-down to squashfs_read_data().
+it could do.  This means the results of detectably invalid block sizes
+are passed down to squashfs_read_data().
 
 This situation is sub-optimal because in the case of fragment
 blocks, a fragment cache buffer has to obtained (with possible
@@ -28,13 +28,15 @@ Reproducer
 
 The reproducer generates a Squashfs filesystem and then corrupts the
 block size value for file zero block 0.  If the exploit succeeds this
-corrupted value is not detected, and it is passed to the decompressor
-via squashfs_read_data() which then fails at that point.
+corrupted value is not detected, and an incorrect data block location is
+passed to the decompressor via squashfs_read_data() which then fails at
+that point.
 
 ====================================================================
 #!/bin/bash
 
-ARGS="-quiet -no-progress -no-fragments -noI -noD -no-sparse -comp gzip"
+ARGS="-quiet -no-progress -no-fragments -noI -no-sparse -comp gzip -b 128K"
+ARGS+=" -action uncompressed@name(zero2)"
 
 finish() {
 	popd 2>&1 > /dev/null
@@ -46,22 +48,20 @@ DIR=$(mktemp -d)
 
 pushd $DIR 2>&1 > /dev/null
 
-echo Create Squashfs filesystem with one file
+echo Create Squashfs filesystem with two files
 
-echo "/ d 0777 0 0" > pseudo
-echo "zero f 0777 0 0 dd if=/dev/zero bs=1024 count=128 2>/dev/null" >> pseudo
+truncate -s 256K zero
+truncate -s 1M zero2
 
-if ! mksquashfs - img.sqsh -pf pseudo $ARGS; then
+if ! mksquashfs zero zero2 img.sqsh $ARGS; then
 	echo Failed to create Squashfs filesystem
 	finish
-
 fi
 
-echo Corrupt the data block size for block 0 in file zero
-echo Flip the compression bit from uncompressed to compressed.
-echo "This is at byte offset 131207 (96 + 128 KiB + 37)"
+echo Corrupt the data block size for block 0 in file zero.
+echo This starts at byte offset 1049004
 
-dd if=/dev/zero of=img.sqsh seek=131205 bs=1 count=1 conv=notrunc status=none
+echo -en "\x01\x00\x02\x00" | dd of=img.sqsh seek=1049004 bs=1 count=4 conv=notrunc status=none
 
 echo Mount the filesystem to /mnt
 
@@ -73,37 +73,38 @@ fi
 echo Read the file zero.
 echo If the exploit succeeds, dmesg should show the following:
 echo "SQUASHFS error: zlib decompression failed, data probably corrupt"
-echo "SQUASHFS error: Failed to read block 0x60: -5"
+echo "SQUASHFS error: Failed to read block 0x20061: -5"
 echo "SQUASHFS error: zlib decompression failed, data probably corrupt"
-echo "SQUASHFS error: Failed to read block 0x60: -5"
-echo "SQUASHFS error: Unable to read data cache entry [60]"
-echo "SQUASHFS error: Unable to read page, block 60, size 20000"
+echo "SQUASHFS error: Failed to read block 0x20061: -5"
+echo "SQUASHFS error: Unable to read data cache entry [20061]"
+echo "SQUASHFS error: Unable to read page, block 20061, size 95"
 
-dd if=/mnt/zero
+dd if=/mnt/zero bs=1024 skip=128 count=1
 
 popd 2>&1> /dev/null
 
 rm -rf $DIR
-==============================================================================
+====================================================================
 
-Link: https://patch.msgid.link/20261125014737.347231-16-phillip@squashfs.org.uk
+Link: https://patch.msgid.link/20261209235049.821595-17-phillip@squashfs.org.uk
 Signed-off-by: Phillip Lougher <phillip@squashfs.org.uk>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: <uncompressed@name>
 
- fs/squashfs/file.c             |    8 ++++--
+ fs/squashfs/file.c             |    8 ++++---
  fs/squashfs/fragment.c         |    2 -
  fs/squashfs/squashfs_fs.h      |    6 -----
- fs/squashfs/squashfs_helpers.h |   36 +++++++++++++++++++++++++++++++
- 4 files changed, 42 insertions(+), 10 deletions(-)
+ fs/squashfs/squashfs_helpers.h |   32 +++++++++++++++++++++++++++++++
+ 4 files changed, 38 insertions(+), 10 deletions(-)
 ---
  fs/squashfs/file.c             |  8 +++++---
  fs/squashfs/fragment.c         |  2 +-
  fs/squashfs/squashfs_fs.h      |  6 ------
- fs/squashfs/squashfs_helpers.h | 36 ++++++++++++++++++++++++++++++++++
- 4 files changed, 42 insertions(+), 10 deletions(-)
+ fs/squashfs/squashfs_helpers.h | 32 ++++++++++++++++++++++++++++++++
+ 4 files changed, 38 insertions(+), 10 deletions(-)
 
 diff --git a/fs/squashfs/file.c b/fs/squashfs/file.c
-index 5c976b20f316..76a61d2cc68c 100644
+index a050c2da4d6c..f7a8782bf5a5 100644
 --- a/fs/squashfs/file.c
 +++ b/fs/squashfs/file.c
 @@ -166,6 +166,7 @@ static long long read_indexes(struct super_block *sb, s64 n,
@@ -140,7 +141,7 @@ index 5c976b20f316..76a61d2cc68c 100644
  }
  
  static inline int read_blocklist(struct inode *inode, s64 index, u64 *block)
-@@ -720,7 +722,7 @@ static loff_t seek_hole_data(struct file *file, loff_t offset, int whence)
+@@ -722,7 +724,7 @@ static loff_t seek_hole_data(struct file *file, loff_t offset, int whence)
  			goto finished;
  
  		for (i = 0; i < indexes; i++) {
@@ -150,7 +151,7 @@ index 5c976b20f316..76a61d2cc68c 100644
  				offset = length;
  				goto finished;
 diff --git a/fs/squashfs/fragment.c b/fs/squashfs/fragment.c
-index 9f63e5b5c513..1f372374c29d 100644
+index d98bf35f9e23..7c0772fe5a8a 100644
 --- a/fs/squashfs/fragment.c
 +++ b/fs/squashfs/fragment.c
 @@ -54,7 +54,7 @@ int squashfs_frag_lookup(struct super_block *sb, unsigned int fragment,
@@ -180,10 +181,10 @@ index 3e7d0730b2d9..6ca8d7227a0e 100644
  #define SQUASHFS_CACHED_BLKS		8
  
 diff --git a/fs/squashfs/squashfs_helpers.h b/fs/squashfs/squashfs_helpers.h
-index 124ee18ed8c9..dc7c64bf61ab 100644
+index 124ee18ed8c9..ef4ef8d80d62 100644
 --- a/fs/squashfs/squashfs_helpers.h
 +++ b/fs/squashfs/squashfs_helpers.h
-@@ -203,4 +203,40 @@ static inline s16 squashfs_xattr_offset(s64 xattr)
+@@ -203,4 +203,36 @@ static inline s16 squashfs_xattr_offset(s64 xattr)
  {
  	return xattr & 0xffff;
  }
@@ -192,10 +193,6 @@ index 124ee18ed8c9..dc7c64bf61ab 100644
 +{
 +	/* reject any size with bits set where they should not be */
 +	if ((size & ~SQUASHFS_COMPRESSED_BIT_BLOCK) > block_size)
-+		return -EIO;
-+
-+	/* a block can't be both full size and compressed */
-+	if (size == block_size)
 +		return -EIO;
 +
 +	/* a zero size block will never have SQUASHFS_COMPRESSED_BIT_BLOCK set */
