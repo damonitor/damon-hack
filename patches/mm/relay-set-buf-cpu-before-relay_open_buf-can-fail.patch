@@ -1,0 +1,84 @@
+From: =?UTF-8?q?Bj=C3=B6rn=20B=C3=A4rtschi?= <linuxsatellite@gmail.com>
+Date: Wed, 9 Dec 2026 21:45:46 +0100
+Subject: [PATCH] relay: set buf->cpu before relay_open_buf() can fail
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+relay_open_buf() only sets buf->cpu once the buffer file has been created.
+If creating the file fails, the error path calls relay_destroy_buf(),
+which clears chan->buf[buf->cpu] - with buf->cpu still 0 from the zeroed
+allocation.  When this happens for CPU 1 or later during relay_open(), it
+wipes the pointer to the CPU 0 buffer that was already set up.  The
+free_bufs loop in relay_open() then skips CPU 0, so that buffer and its
+file are leaked.
+
+For blktrace this leaves debugfs block/<disk>/trace0 behind after a failed
+BLKTRACESETUP, and every later setup on that disk fails with -EIO because
+"trace0" already exists, until reboot.
+
+The same error path is reached from relay_prepare_cpu() when a CPU comes
+online.  There it clears the CPU 0 slot of a channel that is in use, and
+the next relay_reserve() on CPU 0 dereferences NULL.  With blktrace set up
+while CPU 1 was offline, a failed allocation while onlining CPU 1 followed
+by BLKTRACESTART crashes in relay_blktrace_event():
+
+  KASAN: null-ptr-deref in range [0x0000000000000010-0x0000000000000017]
+  RIP: 0010:relay_blktrace_event+0x153/0xc50
+  Call Trace:
+   trace_note
+   blk_trace_startstop
+   blk_trace_ioctl
+
+Set buf->cpu right after the buffer is allocated, so the error path only
+clears the slot of the CPU being set up, which is still empty.
+
+Tested in QEMU (2 CPUs, KASAN) with fail-nth fault injection, stepping
+through every allocation: on BLKTRACESETUP, before the change a failed
+kasprintf() for the "trace1" file name leaves trace0 behind and the next
+setup returns -EIO; on onlining CPU 1 with a channel open, the kernel
+crashes as above.  After the change no file is left behind, and all failed
+CPU onlines, including those failing inside relay_open_buf(), followed by
+tracing on CPU 0 complete without a crash.
+
+Triage, the reproducers, the patch and this changelog were done with an AI
+coding assistant (Claude Opus 5.5).  I reviewed the change and re-ran the
+tests above.
+
+Link: https://patch.msgid.link/20261209.relay-buf-cpu-v1@kernel-lab
+Fixes: 20d8b67c06fa ("relay: add buffer-only channels; useful for early logging")
+Signed-off-by: Björn Bärtschi <linuxsatellite@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Bradley Morgan <bradley.morgan@linux.dev>
+Cc: Jens Axboe <axboe@kernel.dk>
+Cc: Jason Xing <kerneljasonxing@gmail.com>
+
+ kernel/relay.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+---
+ kernel/relay.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/relay.c b/kernel/relay.c
+index 62b059ff27598..c8b6b8a9403af 100644
+--- a/kernel/relay.c
++++ b/kernel/relay.c
+@@ -388,6 +388,7 @@ static struct rchan_buf *relay_open_buf(struct rchan *chan, unsigned int cpu)
+ 	buf = relay_create_buf(chan);
+ 	if (!buf)
+ 		return NULL;
++	buf->cpu = cpu;
+ 
+ 	if (chan->has_base_filename) {
+ 		dentry = relay_create_buf_file(chan, buf, cpu);
+@@ -403,7 +404,6 @@ static struct rchan_buf *relay_open_buf(struct rchan *chan, unsigned int cpu)
+ 			goto free_buf;
+ 	}
+ 
+- 	buf->cpu = cpu;
+  	__relay_reset(buf, 1);
+ 
+  	if(chan->is_global) {
+-- 
+2.47.3
+

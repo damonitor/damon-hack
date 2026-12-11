@@ -1,0 +1,72 @@
+From: Xiaolei Wang <wangxiaolei01@kaihong.com>
+Date: Thu, 10 Dec 2026 09:45:22 +0800
+Subject: [PATCH] params: reject command-line values for parameters without a
+ setter
+
+parse_one() calls kp->ops->set() whenever a value is supplied on the
+command line, assuming every kernel_param_ops has a setter.  The API
+allows .set to be absent: a parameter registered read-only through
+module_param_cb() with an ops that implements only .get is legal, and the
+sysfs store path checks for it and returns -EPERM.  parse_one() does not,
+so the same parameter is rejected cleanly on a sysfs write but
+dereferences a NULL function pointer when it is given as "name=value"
+instead.  Both the boot path and the module load path go through
+parse_args(), so the missing check is reachable from either:
+
+ Unable to handle kernel NULL pointer dereference at virtual address
+   ESR = 0x0000000086000004
+   EC = 0x21: IABT (current EL), IL = 32 bits
+   FSC = 0x04: level 0 translation fault
+ Internal error: Oops: 0000000086000004 [#1]  SMP
+ Modules linked in: dmatest(+) [last unloaded: dmatest]
+ CPU: 3 UID: 0 PID: 1769 Comm: insmod
+   Tainted: G    B            N  7.4.0-rc6-...-dirty #18 PREEMPT_{RT,(full)}
+ pc : 0x0
+ lr : parse_args+0x454/0x5f0
+ Call trace:
+  0x0 (P)
+  load_module+0x5078/0x5be0
+  init_module_from_file+0x15c/0x180
+  idempotent_init_module+0x2e0/0x578
+  ...
+  el0t_64_sync+0x198/0x1a0
+ ---[ end trace 0000000000000000 ]---
+
+Handle the case before the call: if the parameter has no setter, return
+-EPERM as param_attr_store() does.  parse_args() then reports the
+parameter as invalid and the value is ignored, and load_module() fails
+cleanly instead of dereferencing NULL.
+
+Link: https://patch.msgid.link/20261210014522.332727-1-xiaoleiwangxiaolei@gmail.com
+Signed-off-by: Xiaolei Wang <wangxiaolei01@kaihong.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Petr Pavlu <petr.pavlu@suse.com>
+Cc: Sami Tolvanen <samitolvanen@google.com>
+Cc: Aaron Tomlin <atomlin@atomlin.com>
+Cc: Daniel Gomez <da.gomez@samsung.com>
+Cc: Zenghui Yu <zenghui.yu@linux.dev>
+Cc: Shashank Balaji <shashank.mahadasyam@sony.com>
+Cc: Jiacheng Yu <yujiacheng3@huawei.com>
+
+ kernel/params.c |    2 ++
+ 1 file changed, 2 insertions(+)
+---
+ kernel/params.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/kernel/params.c b/kernel/params.c
+index a45a0201cb4fb..7d5361d9af11f 100644
+--- a/kernel/params.c
++++ b/kernel/params.c
+@@ -143,6 +143,8 @@ static int parse_one(char *param,
+ 			if (!val &&
+ 			    !(params[i].ops->flags & KERNEL_PARAM_OPS_FL_NOARG))
+ 				return -EINVAL;
++			if (!params[i].ops->set)
++				return -EPERM;
+ 			pr_debug("handling %s with value '%s'\n", param,
+ 				val ? val : "no-arg");
+ 			kernel_param_lock(params[i].mod);
+-- 
+2.47.3
+

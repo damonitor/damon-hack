@@ -1,50 +1,57 @@
 From: Jianyue Wu <wujianyue000@gmail.com>
-Date: Wed, 9 Dec 2026 08:43:00 +0800
+Date: Thu, 10 Dec 2026 21:06:07 +0800
 Subject: [PATCH] mm/hugetlb: preserve HPAGE_RESV_UNMAPPED across VMA splits
  and mremap
 
-When the reservation owner cannot allocate a CoW folio, it unmaps that
-folio from other private VMAs. It sets HPAGE_RESV_UNMAPPED on those VMAs
-so later faults return SIGBUS instead of silently replacing their data.
+When the reservation owner cannot allocate a HugeTLB CoW folio, it unmaps
+that folio from other private VMAs.  It sets HPAGE_RESV_UNMAPPED on those
+VMAs so later faults fail with SIGBUS instead of silently replacing their
+data.
 
-A VMA split copies vm_private_data before it takes the file rmap lock.
-If the owner unmaps a folio in that interval, it marks only the source
-VMA. The new VMA can cover the unmapped address without the flag.
+A VMA split copies vm_private_data before it takes the file rmap lock.  If
+the owner unmaps a folio in that interval, it marks only the source VMA.
+The new VMA can cover the unmapped address without the flag.
 
-The same problem occurs when mremap() copies a VMA. The owner can unmap
-the source after the VMA copy but before the page-table move. The move
+The same problem occurs when mremap() copies a VMA.  The owner can unmap
+the source after the VMA copy but before the page-table move.  The move
 then skips the empty source PTE and leaves the destination without the
-flag. A later fault can silently return a zeroed folio.
+flag.
 
-Both races can cause silent data loss.  If a reservation owner fails to
-allocate a HugeTLB CoW folio, it unmaps that folio from other private
-VMAs.  A concurrent VMA split or mremap() can leave the affected address
-in a VMA without HPAGE_RESV_UNMAPPED.  A later fault can then supply a
+Both races can cause silent data loss in userspace: the affected address
+remains in a VMA without HPAGE_RESV_UNMAPPED, so a later fault supplies a
 zeroed folio instead of failing with SIGBUS.
 
 Copy HPAGE_RESV_UNMAPPED from the source VMA in hugetlb_split() and
-move_hugetlb_page_tables(). Both helpers hold the file rmap write lock,
-which also protects unmap_ref_private(). Copy the flag before completing
-the split or moving the PTEs. If the owner unmaps the folio later, it can
+move_hugetlb_page_tables().  Both helpers hold the file rmap write lock,
+which also protects unmap_ref_private().  Copy the flag before completing
+the split or moving the PTEs.  If the owner unmaps the folio later, it can
 find the destination mapping.
 
-Link: https://patch.msgid.link/20261209004300.110088-1-wujianyue000@gmail.com
+With a widened race, both VMA split and mremap reproduced the bug: after
+the owner's failed CoW allocation, the copied VMA lost HPAGE_RESV_UNMAPPED
+and a later fault returned zeroes.  With the patch, the same interleavings
+retained the flag and the fault delivered SIGBUS.  Successful-CoW controls
+preserved the original data on both kernels.
+
+Link: https://patch.msgid.link/20261210130607.149402-1-wujianyue000@gmail.com
 Fixes: 04f2cbe35699 ("hugetlb: guarantee that COW faults for a process that called mmap(MAP_PRIVATE) on hugetlbfs will succeed")
 Signed-off-by: Jianyue Wu <wujianyue000@gmail.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
 Closes: https://sashiko.dev/bug/linux-b89ccaf3-004c-438f-993c-41b1dce2da11
-Cc: Muchun Song <muchun.song@linux.dev>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
 Cc: Oscar Salvador <osalvador@suse.de>
 Cc: David Hildenbrand <david@kernel.org>
+Cc: <stable@vger.kernel.org>
 
- mm/hugetlb.c |   12 ++++++++++++
- 1 file changed, 12 insertions(+)
+ mm/hugetlb.c |   16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
 ---
- mm/hugetlb.c | 12 ++++++++++++
- 1 file changed, 12 insertions(+)
+ mm/hugetlb.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
 
 diff --git a/mm/hugetlb.c b/mm/hugetlb.c
-index 8f8d141221cc..190bfa99820b 100644
+index 8f8d141221cce..0c9e6a255ae4a 100644
 --- a/mm/hugetlb.c
 +++ b/mm/hugetlb.c
 @@ -4978,6 +4978,14 @@ void hugetlb_split(struct vm_area_struct *vma, struct vm_area_struct *new,
@@ -52,22 +59,26 @@ index 8f8d141221cc..190bfa99820b 100644
  	i_mmap_assert_write_locked(vma->vm_file->f_mapping);
  
 +	/*
-+	 * The reservation owner can unmap folios after vm_area_dup().
-+	 * Copy the source VMA's flag while holding the file rmap lock.
++	 * The reservation owner can unmap a folio after vm_area_dup(),
++	 * leaving the new VMA without the flag that makes faults fail.
 +	 */
-+	if (!(vma->vm_flags & VM_MAYSHARE) &&
++	if (!vma_test(vma, VMA_MAYSHARE_BIT) &&
 +	    is_vma_resv_set(vma, HPAGE_RESV_UNMAPPED))
 +		set_vma_resv_flags(new, HPAGE_RESV_UNMAPPED);
 +
  	/* Shared PMDs require a hugetlb VMA lock. */
  	if (!__vma_shareable_lock(vma))
  		return;
-@@ -5360,6 +5368,10 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
+@@ -5360,6 +5368,14 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
  	/* Prevent race with file truncation */
  	hugetlb_vma_lock_write(vma);
  	i_mmap_lock_write(mapping);
-+	/* Copy the source VMA's flag even if its PTEs are empty. */
-+	if (!(vma->vm_flags & VM_MAYSHARE) &&
++	/*
++	 * The reservation owner can unmap the source folio before the
++	 * move, leaving the destination VMA without the flag that makes
++	 * faults fail.
++	 */
++	if (!vma_test(vma, VMA_MAYSHARE_BIT) &&
 +	    is_vma_resv_set(vma, HPAGE_RESV_UNMAPPED))
 +		set_vma_resv_flags(new_vma, HPAGE_RESV_UNMAPPED);
  	if (anon_vma)

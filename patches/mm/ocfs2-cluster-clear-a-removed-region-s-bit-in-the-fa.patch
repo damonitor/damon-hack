@@ -1,0 +1,67 @@
+From: Nico Schmidt <nico.schmidt@pegaprox.com>
+Date: Wed, 9 Dec 2026 18:11:59 +0100
+Subject: [PATCH] ocfs2/cluster: clear a removed region's bit in the failed
+ region bitmap
+
+In global heartbeat mode o2hb_write_timeout() fences the node once the
+failed regions reach half of the quorum regions.  A region that times out
+gets its bit set in o2hb_failed_region_bitmap, and the bit is cleared
+again only when that region arms its write timeout after a successful
+heartbeat.
+
+o2hb_heartbeat_group_drop_item() clears the bit of a removed region in the
+region, live and quorum bitmaps, but not in the failed bitmap.  So when
+the admin removes a region whose device has failed, its failed bit stays
+behind: the node counts one failed region more than it runs, and the next
+timeout of any remaining region can fence the node although a majority of
+its regions is alive.  With four regions, one failed and then removed, the
+node runs three regions with failed = 1; one more timeout gives failed = 2
+against quorum = 3, and it fences.  The stale bit also applies to the next
+region that gets the same region number, until that region arms its write
+timeout.
+
+Reproduced on v7.4-rc5 with two QEMU nodes, four global heartbeat regions
+and a mounted volume: after the device of one region failed (SCSI device
+state "offline") and that region timed out and was removed the way o2cb
+does it, /sys/kernel/debug/o2hb/failed_regions still listed its number
+with three quorum regions left, and the timeout of a second region fenced
+the node.  With this change failed_regions was empty after the removal and
+the second timeout left failed = 1 of 3, without a fence.
+
+Clear the bit together with the others when the region is dropped, as
+commit ffee223a9af4 ("ocfs2/cluster: Remove dropped region from o2hb
+quorum region bitmap") did for the quorum bitmap.  The analysis, the
+reproduction and this patch were prepared with the help of an AI coding
+assistant (Claude Code).
+
+Link: https://patch.msgid.link/20261209171146.3492957-1-nico.schmidt@pegaprox.com
+Fixes: b1c5ebfbe398 ("ocfs2/cluster: Maintain bitmap of failed regions")
+Signed-off-by: Nico Schmidt <nico.schmidt@pegaprox.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+Cc: Heming Zhao <heming.zhao@suse.com>
+Cc: <stable@vger.kernel.org>
+
+ fs/ocfs2/cluster/heartbeat.c |    1 +
+ 1 file changed, 1 insertion(+)
+---
+ fs/ocfs2/cluster/heartbeat.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/fs/ocfs2/cluster/heartbeat.c b/fs/ocfs2/cluster/heartbeat.c
+index 7a18e71b507b3..77e3dec0609b7 100644
+--- a/fs/ocfs2/cluster/heartbeat.c
++++ b/fs/ocfs2/cluster/heartbeat.c
+@@ -2262,6 +2262,7 @@ static void o2hb_heartbeat_group_drop_item(struct config_group *group,
+ 		if (test_bit(reg->hr_region_num, o2hb_quorum_region_bitmap))
+ 			quorum_region = 1;
+ 		clear_bit(reg->hr_region_num, o2hb_quorum_region_bitmap);
++		clear_bit(reg->hr_region_num, o2hb_failed_region_bitmap);
+ 		spin_unlock(&o2hb_live_lock);
+ 		printk(KERN_NOTICE "o2hb: Heartbeat %s on region %s (%pg)\n",
+ 		       ((atomic_read(&reg->hr_steady_iterations) == 0) ?
+-- 
+2.47.3
+
