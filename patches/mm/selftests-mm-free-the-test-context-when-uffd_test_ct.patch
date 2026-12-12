@@ -16,6 +16,8 @@ with a misleading "memory allocation failed".
 Unmap the areas allocated so far when uffd_test_ctx_init() fails and
 close the userfaultfd when userfaultfd_open() fails.
 
+[rppt@kernel.org: fix leak after mmap failure]
+  Link: https://patch.msgid.link/w70kCZ1GO7HQGFn@kernel.org
 Link: https://patch.msgid.link/20261203-fixes-uffd-sashiko-v2-4-308ce557a7b6@kernel.org
 Fixes: 1c8d39fa7b63 ("selftests/mm: call uffd_test_ctx_clear at the end of the test")
 Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
@@ -27,17 +29,60 @@ Cc: David Hildenbrand <david@kernel.org>
 Cc: Peter Xu <peterx@redhat.com>
 Cc: Suren Baghdasaryan <surenb@google.com>
 
- tools/testing/selftests/mm/uffd-common.c |   27 +++++++++++++++++----
- 1 file changed, 23 insertions(+), 4 deletions(-)
+ tools/testing/selftests/mm/uffd-common.c |   47 ++++++++++++++++-----
+ 1 file changed, 38 insertions(+), 9 deletions(-)
 ---
- tools/testing/selftests/mm/uffd-common.c | 27 ++++++++++++++++++++----
- 1 file changed, 23 insertions(+), 4 deletions(-)
+ tools/testing/selftests/mm/uffd-common.c | 47 +++++++++++++++++++-----
+ 1 file changed, 38 insertions(+), 9 deletions(-)
 
 diff --git a/tools/testing/selftests/mm/uffd-common.c b/tools/testing/selftests/mm/uffd-common.c
-index 9611c96d38215..92a0572cc6544 100644
+index 9611c96d38215..e16cddb86b143 100644
 --- a/tools/testing/selftests/mm/uffd-common.c
 +++ b/tools/testing/selftests/mm/uffd-common.c
-@@ -269,12 +269,17 @@ int userfaultfd_open(uffd_global_test_opts_t *gopts, uint64_t *features)
+@@ -90,21 +90,24 @@ static int hugetlb_allocate_area(uffd_global_test_opts_t *gopts, void **alloc_ar
+ 	void *area_alias = NULL;
+ 	char **alloc_area_alias;
+ 	int mem_fd = uffd_mem_fd_create(size * 2, true);
++	int ret;
+ 
+ 	*alloc_area = mmap(NULL, size, PROT_READ | PROT_WRITE,
+ 			   (gopts->map_shared ? MAP_SHARED : MAP_PRIVATE) |
+ 			   (is_src ? 0 : MAP_NORESERVE),
+ 			   mem_fd, offset);
+ 	if (*alloc_area == MAP_FAILED) {
+-		*alloc_area = NULL;
+-		return -errno;
++		ret = -errno;
++		goto err_close;
+ 	}
+ 
+ 	if (gopts->map_shared) {
+ 		area_alias = mmap(NULL, size, PROT_READ | PROT_WRITE,
+ 				  MAP_SHARED, mem_fd, offset);
+-		if (area_alias == MAP_FAILED)
+-			return -errno;
++		if (area_alias == MAP_FAILED) {
++			ret = -errno;
++			goto err_unmap;
++		}
+ 	}
+ 
+ 	if (is_src) {
+@@ -117,6 +120,13 @@ static int hugetlb_allocate_area(uffd_global_test_opts_t *gopts, void **alloc_ar
+ 
+ 	close(mem_fd);
+ 	return 0;
++
++err_unmap:
++	munmap(*alloc_area, size);
++err_close:
++	*alloc_area = NULL;
++	close(mem_fd);
++	return ret;
+ }
+ 
+ static void hugetlb_alias_mapping(uffd_global_test_opts_t *gopts, __u64 *start,
+@@ -269,12 +279,17 @@ int userfaultfd_open(uffd_global_test_opts_t *gopts, uint64_t *features)
  	uffdio_api.features = *features;
  	if (ioctl(gopts->uffd, UFFDIO_API, &uffdio_api))
  		/* Probably lack of CAP_PTRACE? */
@@ -56,7 +101,7 @@ index 9611c96d38215..92a0572cc6544 100644
  }
  
  static inline void munmap_area(uffd_global_test_opts_t *gopts, void **area)
-@@ -333,24 +338,30 @@ int uffd_test_ctx_init(uffd_global_test_opts_t *gopts, uint64_t features, const
+@@ -333,24 +348,30 @@ int uffd_test_ctx_init(uffd_global_test_opts_t *gopts, uint64_t features, const
  	}
  
  	ret = uffd_test_ops->allocate_area(gopts, (void **) &gopts->area_src, true);
@@ -64,16 +109,17 @@ index 9611c96d38215..92a0572cc6544 100644
  	if (ret) {
  		if (errmsg)
  			*errmsg = "memory allocation failed";
- 		return ret;
- 	}
- 
+-		return ret;
++		goto err_unmap_src;
++	}
++
 +	ret = uffd_test_ops->allocate_area(gopts, (void **) &gopts->area_dst, false);
 +	if (ret) {
 +		if (errmsg)
 +			*errmsg = "memory allocation failed";
 +		goto err_unmap_src;
-+	}
-+
+ 	}
+ 
  	if (uffd_test_case_ops && uffd_test_case_ops->post_alloc) {
  		ret = uffd_test_case_ops->post_alloc(gopts, errmsg);
  		if (ret)
@@ -90,7 +136,7 @@ index 9611c96d38215..92a0572cc6544 100644
  	}
  
  	gopts->count_verify = malloc(gopts->nr_pages * sizeof(unsigned long long));
-@@ -399,6 +410,14 @@ int uffd_test_ctx_init(uffd_global_test_opts_t *gopts, uint64_t features, const
+@@ -399,6 +420,14 @@ int uffd_test_ctx_init(uffd_global_test_opts_t *gopts, uint64_t features, const
  			err("pipe");
  
  	return 0;
