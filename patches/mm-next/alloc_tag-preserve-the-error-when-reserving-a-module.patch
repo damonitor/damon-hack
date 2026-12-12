@@ -1,0 +1,78 @@
+From: Suren Baghdasaryan <surenb@google.com>
+Date: Thu, 10 Dec 2026 19:00:39 -0800
+Subject: [PATCH] alloc_tag: preserve the error when reserving a module tag
+ area fails
+
+Patch series "alloc_tag: fixes for module tag area handling and the
+show_mem() report", v3.
+
+This series fixes three issues in memory allocation profiling which were
+reported by Sashiko.
+
+Patches 1 and 2 fix the error handling while operating on the maple tree
+which tracks the areas reserved for module allocation tags.  Patch 3 fixes
+the locking used by the "Memory allocations" report in __show_mem(), which
+can be called from any context, including hardirq or NMI as well as on
+PREEMPT_RT.  It also moves top allocation reporting code from __show_mem()
+into separate alloc_tag_show_top_users() function.
+
+
+This patch (of 3):
+
+When storing the module area fails after the padding in front of it was
+stored, reserve_module_tags() removes the padding with mas_erase() and
+only then reads the error from the maple state. mas_erase() walks the
+tree and overrides the error stored in mas.node, therefore the correct
+error code gets cleared and later treated as area reservation success.
+This leaves the same memory area available for allocation to subsequent
+modules, causing silent memory corruption of allocation tags.
+
+Store the error before removing the padding.
+
+Link: https://lore.kernel.org/20261211030041.2301648-1-surenb@google.com
+Link: https://patch.msgid.link/20261211030041.2301648-2-surenb@google.com
+Link: https://lore.kernel.org/all/20261209020219.509452-1-surenb@google.com/ [1]
+Fixes: 0db6f8d7820a ("alloc_tag: load module tags into separate contiguous memory")
+Signed-off-by: Suren Baghdasaryan <surenb@google.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Closes: https://sashiko.dev/#/bug/linux-64e7eab3-9791-43b6-a55e-fc05f931983c
+Reviewed-by: Liam R. Howlett (Google) <liam@infradead.org>
+Reviewed-by: Hao Ge <hao.ge@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Brendan Jackman <brendan.jackman@linux.dev>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Sebastian Andrzej Siewior <bigeasy@linutronix.de>
+Cc: <clrkwllms@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Pasha Tatashin <pasha.tatashin@soleen.com>
+Cc: Yueyang Pan <pyyjason@gmail.com>
+Cc: Usama Arif <usamaarif642@gmail.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/alloc_tag.c |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+---
+ mm/alloc_tag.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/alloc_tag.c b/mm/alloc_tag.c
+index 18bec85b6220d..b4e55bbf57f6b 100644
+--- a/mm/alloc_tag.c
++++ b/mm/alloc_tag.c
+@@ -1010,9 +1010,10 @@ static void *reserve_module_tags(struct module *mod, unsigned long size,
+ 		mas.last = offset + size - 1;
+ 		mas_store(&mas, mod);
+ 		if (mas_is_err(&mas)) {
++			/* mas_erase() resets the error in the maple state */
++			ret = ERR_PTR(xa_err(mas.node));
+ 			mas.index = pad_start;
+ 			mas_erase(&mas);
+-			ret = ERR_PTR(xa_err(mas.node));
+ 		}
+ 	} else {
+ 		mas.last = offset + size - 1;
+-- 
+2.47.3
+

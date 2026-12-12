@@ -1,0 +1,48 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Thu, 29 Oct 2026 01:43:24 +0000
+Subject: [PATCH] ipc/msg: clamp negative MSG_INFO usage counts
+
+MSG_INFO can report negative usage during ordinary queue traffic.  For
+example, ipcs -q -u prints negative header counts and converts negative
+byte counts into enormous unsigned used-space values.
+
+percpu_counter_sum() can sample the sending CPU before an enqueue and the
+receiving CPU after the matching dequeue, yielding a negative total.
+Clamp both counts to [0, INT_MAX] before converting to int.  The
+statistics remain an approximate, non-atomic snapshot.
+
+Fixes: 72d1e611082e ("ipc/msg: mitigate the lock contention with percpu counter")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: David Laight <david.laight.linux@gmail.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Manfred Spraul <manfred@colorfullife.com>
+Cc: <stable@vger.kernel.org>
+
+ ipc/msg.c |    8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+---
+ ipc/msg.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/ipc/msg.c b/ipc/msg.c
+index a31876f38a619..a4994a2dbcc25 100644
+--- a/ipc/msg.c
++++ b/ipc/msg.c
+@@ -504,10 +504,10 @@ static int msgctl_info(struct ipc_namespace *ns, int msqid,
+ 	max_idx = ipc_get_maxidx(&msg_ids(ns));
+ 	up_read(&msg_ids(ns).rwsem);
+ 	if (cmd == MSG_INFO) {
+-		msginfo->msgmap = min(percpu_counter_sum(&ns->percpu_msg_hdrs),
+-				     INT_MAX);
+-		msginfo->msgtql = min(percpu_counter_sum(&ns->percpu_msg_bytes),
+-				     INT_MAX);
++		msginfo->msgmap = clamp(percpu_counter_sum(&ns->percpu_msg_hdrs),
++					0, INT_MAX);
++		msginfo->msgtql = clamp(percpu_counter_sum(&ns->percpu_msg_bytes),
++					0, INT_MAX);
+ 	} else {
+ 		msginfo->msgmap = MSGMAP;
+ 		msginfo->msgpool = MSGPOOL;
+-- 
+2.47.3
+

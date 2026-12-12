@@ -1,0 +1,66 @@
+From: Avi Weiss <thnkslprpt@gmail.com>
+Date: Sun, 6 Dec 2026 06:43:37 +0200
+Subject: [PATCH] watchdog/softlockup: fix CPU utilization across counter
+ wraparound
+
+update_cpustat() keeps the low 16 bits of each quantized CPU time counter.
+Subtracting two u16 values promotes them to int, so a counter that wraps
+gives a negative delta.
+
+For the sample that spans the wraparound, the softlockup report can show
+100% utilization instead of 58%, for example when the counter advances
+from 65500 to 100 over the default four-second sample period.
+
+Store the difference in a u16 to recover the modular delta before scaling
+it.  Keep the percentage in an unsigned int until after applying the 100%
+cap.
+
+Link: https://patch.msgid.link/20261206044337.93661-1-thnkslprpt@gmail.com
+Fixes: d7037381d002 ("watchdog/softlockup: Low-overhead detection of interrupt storm")
+Signed-off-by: Avi Weiss <thnkslprpt@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Petr Mladek <pmladek@suse.com>
+Cc: Douglas Anderson <dianders@chromium.org>
+Cc: Thomas Gleixner <tglx@kernel.org>
+Cc: Bitao Hu <yaoma@linux.alibaba.com>
+Cc: ZhenguoYao <yaozhenguo1@gmail.com>
+Cc: Mayank Rungta <mrungta@google.com>
+Cc: Bradley Morgan <bradley.morgan@linux.dev>
+Cc: <liusong@linux.alibaba.com>
+Cc: <stable@vger.kernel.org> # v6.18+
+
+ kernel/watchdog.c |    8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+---
+ kernel/watchdog.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/watchdog.c b/kernel/watchdog.c
+index 64da2e5001440..b755642605624 100644
+--- a/kernel/watchdog.c
++++ b/kernel/watchdog.c
+@@ -489,8 +489,8 @@ static u16 get_16bit_precision(u64 data_ns)
+ static void update_cpustat(void)
+ {
+ 	int i;
+-	u8 util;
+-	u16 old_stat, new_stat;
++	unsigned int util;
++	u16 old_stat, new_stat, delta;
+ 	struct kernel_cpustat kcpustat;
+ 	u64 *cpustat = kcpustat.cpustat;
+ 	u8 tail = __this_cpu_read(cpustat_tail);
+@@ -501,7 +501,9 @@ static void update_cpustat(void)
+ 	for (i = 0; i < NUM_STATS_PER_GROUP; i++) {
+ 		old_stat = __this_cpu_read(cpustat_old[i]);
+ 		new_stat = get_16bit_precision(cpustat[tracked_stats[i]]);
+-		util = DIV_ROUND_UP(100 * (new_stat - old_stat), sample_period_16);
++		/* Take the delta modulo 2^16 before scaling it. */
++		delta = new_stat - old_stat;
++		util = DIV_ROUND_UP(100U * delta, sample_period_16);
+ 		/*
+ 		 * Since we use 16-bit precision, the raw data will undergo
+ 		 * integer division, which may sometimes result in data loss,
+-- 
+2.47.3
+

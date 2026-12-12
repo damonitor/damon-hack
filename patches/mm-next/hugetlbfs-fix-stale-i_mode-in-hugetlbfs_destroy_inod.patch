@@ -1,0 +1,50 @@
+From: Jin Huang <studyjinhuang@gmail.com>
+Date: Thu, 10 Dec 2026 04:19:50 -0700
+Subject: [PATCH] hugetlbfs: fix stale i_mode in hugetlbfs_destroy_inode
+ tracepoint
+
+If security_inode_alloc() fails in inode_init_always(), e.g.  because the
+LSM inode blob cannot be allocated, alloc_inode() passes the inode
+straight to ->destroy_inode().  hugetlbfs_destroy_inode() then emits the
+hugetlbfs_destroy_inode event, which records i_mode, but nothing has set
+i_mode yet: hugetlbfs_get_inode() sets it only after new_inode() returns,
+and inode_init_always() does not reset it.  The event thus reports the
+mode of the hugetlbfs inode that last used the slab object, next to ino 0:
+
+  hugetlbfs_destroy_inode: dev 0,62 ino 0 mode 0100751 size 0 nlink 1 ...
+
+Zero i_mode in hugetlbfs_alloc_inode(), as xfs_inode_alloc() does.
+
+Link: https://patch.msgid.link/20261210111950.852198-1-studyjinhuang@gmail.com
+Fixes: 014ad7c42a69 ("hugetlbfs: use tracepoints in hugetlbfs functions.")
+Signed-off-by: Jin Huang <studyjinhuang@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/#/bug/linux-e475efcf-eddb-4811-8c0f-aa346aae02fc
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Christian Brauner <brauner@kernel.org>
+
+ fs/hugetlbfs/inode.c |    1 +
+ 1 file changed, 1 insertion(+)
+---
+ fs/hugetlbfs/inode.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+index 967e6cc52f48a..e0dfe96e5ca3b 100644
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -1208,6 +1208,7 @@ static struct inode *hugetlbfs_alloc_inode(struct super_block *sb)
+ 		hugetlbfs_inc_free_inodes(sbinfo);
+ 		return NULL;
+ 	}
++	p->vfs_inode.i_mode = 0;
+ 	return &p->vfs_inode;
+ }
+ 
+-- 
+2.47.3
+

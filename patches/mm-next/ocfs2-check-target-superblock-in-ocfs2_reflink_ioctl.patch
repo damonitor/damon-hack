@@ -1,0 +1,48 @@
+From: Peter Graham <petegeeg@gmail.com>
+Date: Wed, 9 Dec 2026 14:33:59 -0500
+Subject: [PATCH] ocfs2: check target superblock in ocfs2_reflink_ioctl()
+
+ocfs2_reflink_ioctl() resolves the user-supplied oldname and newname paths
+and checks only that both reside on the same mount, without verifying that
+they belong to the OCFS2 superblock of the ioctl file descriptor.  On an
+OCFS2 mount with refcount support enabled, passing paths on another
+filesystem causes ocfs2_reflink() to interpret the foreign superblock's
+s_fs_info as struct ocfs2_super, resulting in a slab-out-of-bounds read in
+ocfs2_refcount_tree() (or further type-confused superblock and inode
+access if the refcount feature bit happens to be set).  Reject
+cross-superblock paths with -EXDEV by checking old_path.dentry->d_sb !=
+inode->i_sb alongside the mount check.
+
+Link: https://patch.msgid.link/20261209193359.c112a36fd1763c69@gmail.com
+Fixes: bd50873dc725 ("ocfs2: Add ioctl for reflink.")
+Signed-off-by: Peter Graham <petegeeg@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+Cc: Heming Zhao <heming.zhao@suse.com>
+Cc: <stable@vger.kernel.org>
+
+ fs/ocfs2/refcounttree.c |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+---
+ fs/ocfs2/refcounttree.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/fs/ocfs2/refcounttree.c b/fs/ocfs2/refcounttree.c
+index 9690cd1ac85ad..f4ea2259275f8 100644
+--- a/fs/ocfs2/refcounttree.c
++++ b/fs/ocfs2/refcounttree.c
+@@ -4487,7 +4487,8 @@ int ocfs2_reflink_ioctl(struct inode *inode,
+ 	}
+ 
+ 	error = -EXDEV;
+-	if (old_path.mnt != new_path.mnt) {
++	if (old_path.mnt != new_path.mnt ||
++	    old_path.dentry->d_sb != inode->i_sb) {
+ 		mlog_errno(error);
+ 		goto out_dput;
+ 	}
+-- 
+2.47.3
+

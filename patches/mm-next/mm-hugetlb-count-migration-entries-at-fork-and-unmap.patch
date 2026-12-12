@@ -1,0 +1,139 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Tue, 8 Dec 2026 15:50:21 +0100
+Subject: [PATCH] mm/hugetlb: count migration entries at fork and unmap
+
+HugetlbPages in /proc/<pid>/status can be wrong, and even drop below
+zero, if we fork() or unmap while mapped hugetlb folios are being
+migrated.
+
+There is an inconsistency: when installing migration entries we don't
+adjust the counter, treating them as if they were present. However, when
+copying or unmapping a migration entry, we don't adjust the counter like
+we would for a present entry.
+
+Let's fix it by adjusting the counter also for migration entries in
+these cases. Add pte_is_migration_entry() like we did for other softleaf
+types already.
+
+This has low urgency and given that this has been around forever and
+likely nobody cares, let's not CC stable.
+
+Link: https://patch.msgid.link/20261208-hugetlb_fixes_2-v3-29-c58829b0625c@kernel.org
+Fixes: 5d317b2b6536 ("mm: hugetlb: proc: add HugetlbPages field to /proc/PID/status")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: "Ritesh Harjani (IBM)" <ritesh.list@gmail.com>
+
+ include/linux/leafops.h |   11 +++++++++++
+ mm/hugetlb.c            |    3 +++
+ 2 files changed, 14 insertions(+)
+---
+ include/linux/leafops.h | 11 +++++++++++
+ mm/hugetlb.c            |  3 +++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/include/linux/leafops.h b/include/linux/leafops.h
+index 4c016fc286908..50e2f5ae4919a 100644
+--- a/include/linux/leafops.h
++++ b/include/linux/leafops.h
+@@ -638,6 +638,17 @@ static inline bool pte_is_uffd_marker(pte_t pte)
+ 	return false;
+ }
+ 
++/**
++ * pte_is_migration_entry() - Does this PTE entry encode a migration entry?
++ * @pte: PTE entry.
++ *
++ * Returns: true if the PTE encodes a migration entry, otherwise false.
++ */
++static inline bool pte_is_migration_entry(pte_t pte)
++{
++	return softleaf_is_migration(softleaf_from_pte(pte));
++}
++
+ #if defined(CONFIG_ZONE_DEVICE) && defined(CONFIG_ARCH_HAS_PMD_SOFTLEAVES)
+ 
+ /**
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 9a05105c8d795..b9e03051b407c 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -5152,6 +5152,7 @@ int copy_hugetlb_page_range(struct mm_struct *dst, struct mm_struct *src,
+ 			if (!userfaultfd_protected(dst_vma))
+ 				entry = pte_swp_clear_uffd(entry);
+ 			set_huge_pte_at(dst, addr, dst_pte, entry, sz);
++			hugetlb_count_add(npages, dst);
+ 		} else if (unlikely(pte_is_marker(entry))) {
+ 			const pte_marker marker = copy_pte_marker(softleaf, dst_vma);
+ 
+@@ -5476,6 +5477,8 @@ static void hugetlb_unmap_range(struct mmu_gather *tlb,
+ 				spin_unlock(ptl);
+ 				continue;
+ 			}
++			if (pte_is_migration_entry(pte))
++				hugetlb_count_sub(pages_per_huge_page(h), mm);
+ 			/*
+ 			 * If the pte was wr-protected by uffd-wp in any of the
+ 			 * swap forms, meanwhile the caller does not want to
+-- 
+2.47.3
+

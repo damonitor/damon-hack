@@ -1,0 +1,274 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Tue, 8 Dec 2026 15:50:24 +0100
+Subject: [PATCH] mm/hugetlb_cgroup: charge faults to mm->owner
+
+We can bypass hugetlb cgroup limits when a kernel thread faults in
+hugetlb pages for a user process: __hugetlb_cgroup_charge_cgroup()
+charges the hugetlb cgroup of current, and kernel threads usually live
+in the root cgroup, which has no limit.
+
+For example, a KVM's async page fault repeats a fault of a vCPU that
+just failed at the limit in a kworker, which then charges the root
+cgroup:
+
+    vCPU thread                     kworker
+    ===========                     =======
+    __kvm_mmu_faultin_pfn()
+      hva_to_pfn(), FOLL_NOWAIT
+        hugetlb_alloc_folio()
+          charge fails
+        KVM_PFN_ERR_NEEDS_IO
+      kvm_setup_async_pf()
+                                    async_pf_execute()
+                                      get_user_pages_remote()
+                                        hugetlb_alloc_folio()
+                                          charges the root
+
+Let's fix it by charging the hugetlb cgroup of mm->owner whenever we
+allocate or reserve for an mm, like memcg does. If we don't allocate for
+a specific mm, we use current->mm, again like memcg. Unlike memcg, which
+falls back to the root cgroup, we fail the charge if the mm has no owner
+(anymore), as we would otherwise bypass the limits again. As mm->owner
+depends on CONFIG_MEMCG, nothing changes without it.
+
+This changes the charged hugetlb cgroup in these scenarios:
+
+ (1) Kernel threads that fault on a user mm, such as KVM async page
+     faults, kvm_xen_set_evtchn() in the irqfd work item and
+     iommu_sva_handle_mm(), now charge the cgroup of mm->owner instead
+     of the root cgroup.
+ (2) vhost kthread workers, which join the cgroups of the task that
+     created them, now charge the cgroup of mm->owner.
+ (3) With cgroup v1, threads of a process that are in different hugetlb
+     cgroups now all charge the cgroup of mm->owner.
+ (4) Processes that fault on the mm of another process, such as a
+     userfaultfd monitor (UFFDIO_COPY) or remote GUP through ptrace,
+     /proc/pid/mem or process_vm_writev(), now charge the cgroup of the
+     target's mm->owner instead of their own cgroup.
+
+... which should just be the right thing to do.
+
+This has low urgency, as it only affects hugetlb cgroup limits. Let's
+not CC stable, as this might not be particularly easy to backport.
+
+Link: https://patch.msgid.link/20261208-hugetlb_fixes_2-v3-32-c58829b0625c@kernel.org
+Fixes: 6d76dcf40405 ("hugetlb/cgroup: add charge/uncharge routines for hugetlb cgroup")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Reviewed-by: Hongfu Li <lihongfu@kylinos.cn>
+Acked-by: Harry Yoo (Meta) <harry@kernel.org>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: "Ritesh Harjani (IBM)" <ritesh.list@gmail.com>
+
+ include/linux/hugetlb_cgroup.h |   10 ++++-----
+ mm/hugetlb.c                   |   12 ++++++-----
+ mm/hugetlb_cgroup.c            |   32 ++++++++++++++++++++++++-------
+ 3 files changed, 37 insertions(+), 17 deletions(-)
+---
+ include/linux/hugetlb_cgroup.h | 10 +++++-----
+ mm/hugetlb.c                   | 12 +++++++-----
+ mm/hugetlb_cgroup.c            | 32 +++++++++++++++++++++++++-------
+ 3 files changed, 37 insertions(+), 17 deletions(-)
+
+diff --git a/include/linux/hugetlb_cgroup.h b/include/linux/hugetlb_cgroup.h
+index 1c437eb2e1c30..97208bb9d9639 100644
+--- a/include/linux/hugetlb_cgroup.h
++++ b/include/linux/hugetlb_cgroup.h
+@@ -139,9 +139,9 @@ static inline void resv_map_put_hugetlb_cgroup_uncharge_info(
+ }
+ 
+ extern int hugetlb_cgroup_charge_cgroup(int idx, unsigned long nr_pages,
+-					struct hugetlb_cgroup **ptr);
++		struct mm_struct *mm, struct hugetlb_cgroup **ptr);
+ extern int hugetlb_cgroup_charge_cgroup_rsvd(int idx, unsigned long nr_pages,
+-					     struct hugetlb_cgroup **ptr);
++		struct mm_struct *mm, struct hugetlb_cgroup **ptr);
+ extern void hugetlb_cgroup_commit_charge(int idx, unsigned long nr_pages,
+ 					 struct hugetlb_cgroup *h_cg,
+ 					 struct folio *folio);
+@@ -225,14 +225,14 @@ static inline void resv_map_put_hugetlb_cgroup_uncharge_info(
+ }
+ 
+ static inline int hugetlb_cgroup_charge_cgroup(int idx, unsigned long nr_pages,
+-					       struct hugetlb_cgroup **ptr)
++		struct mm_struct *mm, struct hugetlb_cgroup **ptr)
+ {
+ 	return 0;
+ }
+ 
+ static inline int hugetlb_cgroup_charge_cgroup_rsvd(int idx,
+-						    unsigned long nr_pages,
+-						    struct hugetlb_cgroup **ptr)
++		unsigned long nr_pages, struct mm_struct *mm,
++		struct hugetlb_cgroup **ptr)
+ {
+ 	return 0;
+ }
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 9024ce8b78558..c155f9a8e6d84 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -2316,7 +2316,7 @@ struct folio *alloc_hugetlb_folio_reserve(struct hstate *h, int preferred_nid,
+ 	int idx = hstate_index(h);
+ 	int ret;
+ 
+-	if (hugetlb_cgroup_charge_cgroup(idx, nr_pages, &h_cg))
++	if (hugetlb_cgroup_charge_cgroup(idx, nr_pages, NULL, &h_cg))
+ 		return NULL;
+ 
+ 	spin_lock_irq(&hugetlb_lock);
+@@ -3016,7 +3016,8 @@ void wait_for_freed_hugetlb_folios(void)
+  * hugetlb_alloc_folio - Allocate a hugetlb folio.
+  * @h: Hugetlb state control block.
+  * @mpoli: Interpreted memory policy to use for allocation.
+- * @mm: Memory descriptor of the allocation target.
++ * @mm: Memory descriptor of the allocation target. With CONFIG_MEMCG, the
++ *      hugetlb cgroup of the owner of @mm is charged.
+  * @alloc_flags: Flags controlling the allocation behavior.
+  *
+  * Allocates a hugetlb folio and handles cgroup charging and global hstate
+@@ -3042,10 +3043,10 @@ struct folio *hugetlb_alloc_folio(struct hstate *h,
+ 	int ret;
+ 
+ 	if (charge_hugetlb_cgroup_rsvd &&
+-	    hugetlb_cgroup_charge_cgroup_rsvd(idx, nr_pages, &h_cg_rsvd))
++	    hugetlb_cgroup_charge_cgroup_rsvd(idx, nr_pages, mm, &h_cg_rsvd))
+ 		return ERR_PTR(-ENOSPC);
+ 
+-	if (hugetlb_cgroup_charge_cgroup(idx, nr_pages, &h_cg)) {
++	if (hugetlb_cgroup_charge_cgroup(idx, nr_pages, mm, &h_cg)) {
+ 		ret = -ENOSPC;
+ 		goto err_uncharge_hugetlb_cgroup_rsvd;
+ 	}
+@@ -7002,7 +7003,8 @@ long hugetlb_reserve_pages(struct inode *inode,
+ 	}
+ 
+ 	err = hugetlb_cgroup_charge_cgroup_rsvd(hstate_index(h),
+-				chg * pages_per_huge_page(h), &h_cg);
++						chg * pages_per_huge_page(h),
++						vma ? vma->vm_mm : NULL, &h_cg);
+ 	if (err < 0)
+ 		goto out_err;
+ 
+diff --git a/mm/hugetlb_cgroup.c b/mm/hugetlb_cgroup.c
+index 6ee771334a3bd..67446ad417571 100644
+--- a/mm/hugetlb_cgroup.c
++++ b/mm/hugetlb_cgroup.c
+@@ -281,9 +281,22 @@ static inline void hugetlb_event(struct hugetlb_cgroup *hugetlb, int idx,
+ 		 !hugetlb_cgroup_is_root(hugetlb));
+ }
+ 
++static struct hugetlb_cgroup *hugetlb_cgroup_from_mm(struct mm_struct *mm)
++{
++	struct task_struct *task = current;
++
++#ifdef CONFIG_MEMCG
++	/* Like memcg, charge the owner of the mm we allocate for. */
++	if (!mm)
++		mm = current->mm;
++	if (mm)
++		task = rcu_dereference(mm->owner);
++#endif
++	return task ? hugetlb_cgroup_from_task(task) : NULL;
++}
++
+ static int __hugetlb_cgroup_charge_cgroup(int idx, unsigned long nr_pages,
+-					  struct hugetlb_cgroup **ptr,
+-					  bool rsvd)
++		struct mm_struct *mm, struct hugetlb_cgroup **ptr, bool rsvd)
+ {
+ 	int ret = 0;
+ 	struct page_counter *counter;
+@@ -293,7 +306,12 @@ static int __hugetlb_cgroup_charge_cgroup(int idx, unsigned long nr_pages,
+ 		goto done;
+ again:
+ 	rcu_read_lock();
+-	h_cg = hugetlb_cgroup_from_task(current);
++	h_cg = hugetlb_cgroup_from_mm(mm);
++	if (!h_cg) {
++		rcu_read_unlock();
++		ret = -ENOMEM;
++		goto done;
++	}
+ 	if (!css_tryget(&h_cg->css)) {
+ 		rcu_read_unlock();
+ 		goto again;
+@@ -318,15 +336,15 @@ static int __hugetlb_cgroup_charge_cgroup(int idx, unsigned long nr_pages,
+ }
+ 
+ int hugetlb_cgroup_charge_cgroup(int idx, unsigned long nr_pages,
+-				 struct hugetlb_cgroup **ptr)
++		struct mm_struct *mm, struct hugetlb_cgroup **ptr)
+ {
+-	return __hugetlb_cgroup_charge_cgroup(idx, nr_pages, ptr, false);
++	return __hugetlb_cgroup_charge_cgroup(idx, nr_pages, mm, ptr, false);
+ }
+ 
+ int hugetlb_cgroup_charge_cgroup_rsvd(int idx, unsigned long nr_pages,
+-				      struct hugetlb_cgroup **ptr)
++		struct mm_struct *mm, struct hugetlb_cgroup **ptr)
+ {
+-	return __hugetlb_cgroup_charge_cgroup(idx, nr_pages, ptr, true);
++	return __hugetlb_cgroup_charge_cgroup(idx, nr_pages, mm, ptr, true);
+ }
+ 
+ /* Should be called with hugetlb_lock held */
+-- 
+2.47.3
+

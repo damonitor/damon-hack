@@ -1,0 +1,394 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Fri, 11 Dec 2026 17:43:18 +0800
+Subject: [PATCH] mm/vmemmap-optimization: move common helpers out of
+ sparse-vmemmap
+
+The shared tail page allocation, optimized PTE population and section
+state helpers are common vmemmap optimization mechanics rather than sparse
+vmemmap page-table construction.
+
+Move them to vmemmap-optimization.c so the common implementation has a
+single home and sparse-vmemmap.c keeps only the integration points.
+
+No functional change intended.
+
+Link: https://patch.msgid.link/20261211094320.1731184-6-songmuchun@bytedance.com
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Qi Zheng <qi.zheng@linux.dev>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: Lance Yang <lance.yang@linux.dev>
+
+ include/linux/vmemmap-optimization.h |    7 +
+ mm/sparse-vmemmap.c                  |  144 ------------------------
+ mm/vmemmap-optimization.c            |  149 +++++++++++++++++++++++++
+ 3 files changed, 156 insertions(+), 144 deletions(-)
+---
+ include/linux/vmemmap-optimization.h |   7 ++
+ mm/sparse-vmemmap.c                  | 144 --------------------------
+ mm/vmemmap-optimization.c            | 149 +++++++++++++++++++++++++++
+ 3 files changed, 156 insertions(+), 144 deletions(-)
+
+diff --git a/include/linux/vmemmap-optimization.h b/include/linux/vmemmap-optimization.h
+index 32ae8f6372117..08575fa40cf89 100644
+--- a/include/linux/vmemmap-optimization.h
++++ b/include/linux/vmemmap-optimization.h
+@@ -84,6 +84,7 @@ int vmemmap_optimize_folio(const struct folio *folio,
+ int vmemmap_restore_folio(const struct folio *folio, unsigned long flags);
+ void vmemmap_free_page_list(struct list_head *list);
+ struct page *vmemmap_shared_tail_page(unsigned int order, struct zone *zone);
++int vmemmap_optimizable_pte_populate(pte_t *pte, unsigned long addr, int node);
+ void section_vmemmap_optimization_disable(unsigned long start, unsigned long end);
+ #else
+ static inline unsigned int section_compound_order(const struct mem_section *section)
+@@ -106,6 +107,12 @@ static inline void section_vmemmap_optimization_disable(unsigned long start,
+ {
+ }
+ 
++static inline int vmemmap_optimizable_pte_populate(pte_t *pte, unsigned long addr,
++		int node)
++{
++	return -EOPNOTSUPP;
++}
++
+ static inline unsigned int pfn_to_section_compound_order(unsigned long pfn)
+ {
+ 	return 0;
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index 7c41b751cc033..47cb895723a03 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -150,150 +150,6 @@ int __meminit section_nr_vmemmap_pages(unsigned long pfn, unsigned long nr_pages
+ 	return 0;
+ }
+ 
+-#ifdef CONFIG_VMEMMAP_OPTIMIZATION
+-#define VMEMMAP_OPTIMIZATION_NR_ORDERS	(MAX_FOLIO_ORDER - VMEMMAP_OPTIMIZATION_MIN_ORDER + 1)
+-
+-static __ref struct page **vmemmap_tails(struct zone *zone)
+-{
+-	const size_t size = array_size(VMEMMAP_OPTIMIZATION_NR_ORDERS,
+-				       sizeof(*zone->vmemmap_tails));
+-	struct page **pages = READ_ONCE(zone->vmemmap_tails);
+-
+-	if (pages)
+-		return pages;
+-
+-	pages = slab_is_available() ? kzalloc_objs(*pages, VMEMMAP_OPTIMIZATION_NR_ORDERS) :
+-		memblock_alloc(size, __alignof__(*pages));
+-	if (!pages)
+-		return NULL;
+-
+-	if (cmpxchg(&zone->vmemmap_tails, NULL, pages) != NULL) {
+-		if (slab_is_available())
+-			kfree(pages);
+-		else
+-			memblock_free(pages, size);
+-		pages = READ_ONCE(zone->vmemmap_tails);
+-	}
+-
+-	return pages;
+-}
+-
+-static inline void SetPageVmemmapOptimized(struct page *page)
+-{
+-	set_bit(PG_vmemmap_optimized, &page->flags.f);
+-}
+-
+-struct page __ref *vmemmap_shared_tail_page(unsigned int order, struct zone *zone)
+-{
+-	const unsigned int idx = order - VMEMMAP_OPTIMIZATION_MIN_ORDER;
+-	struct page *page, **pages;
+-	void *addr;
+-
+-	if (WARN_ON_ONCE(idx >= VMEMMAP_OPTIMIZATION_NR_ORDERS))
+-		return NULL;
+-
+-	pages = vmemmap_tails(zone);
+-	if (!pages)
+-		return NULL;
+-
+-	page = READ_ONCE(pages[idx]);
+-	if (page)
+-		return page;
+-
+-	addr = vmemmap_alloc_block(PAGE_SIZE, zone_to_nid(zone));
+-	if (!addr)
+-		return NULL;
+-
+-	for (int i = 0; i < PAGE_SIZE / sizeof(struct page); i++) {
+-		page = (struct page *)addr + i;
+-		memmap_init_page(page, zone_idx(zone), zone_to_nid(zone));
+-		prep_compound_tail(page, NULL, order);
+-	}
+-	SetPageVmemmapOptimized((struct page *)addr);
+-
+-	page = virt_to_page(addr);
+-	if (cmpxchg(&pages[idx], NULL, page) != NULL) {
+-		if (slab_is_available())
+-			__free_page(page);
+-		else
+-			memblock_free(addr, PAGE_SIZE);
+-		page = READ_ONCE(pages[idx]);
+-	}
+-
+-	return page;
+-}
+-
+-void __meminit section_vmemmap_optimization_disable(unsigned long start,
+-		unsigned long end)
+-{
+-	unsigned long pfn = page_to_pfn((struct page *)start);
+-	unsigned long nr_pages = (end - start) / sizeof(struct page);
+-	struct mem_section *section = __pfn_to_section(pfn);
+-
+-	if (nr_pages < PAGES_PER_SECTION) {
+-		VM_WARN_ON_ONCE(section_vmemmap_optimizable(section));
+-		return;
+-	}
+-
+-	VM_WARN_ON_ONCE(!IS_ALIGNED(pfn, PAGES_PER_SECTION));
+-	VM_WARN_ON_ONCE(nr_pages != PAGES_PER_SECTION);
+-	section_set_compound_order(section, 0);
+-}
+-#endif
+-
+-static int __meminit vmemmap_optimizable_pte_populate(pte_t *pte,
+-		unsigned long addr, int node)
+-{
+-	const unsigned long pfn = page_to_pfn((struct page *)addr);
+-	const unsigned int order = pfn_to_section_compound_order(pfn);
+-	pte_t entry = ptep_get(pte);
+-	struct zone *zone;
+-	struct page *page;
+-
+-	/*
+-	 * Before slab is available, vmemmap optimization is used for early
+-	 * system RAM, whose zone can be determined from the PFN.
+-	 *
+-	 * Once slab is available, only ZONE_DEVICE memory reaches this
+-	 * optimized population path. Its zone span has not been initialized
+-	 * while its vmemmap is being populated, so pfn_to_zone() cannot be
+-	 * used. Obtain ZONE_DEVICE directly from the node instead.
+-	 */
+-	zone = slab_is_available() ? device_zone(node) : pfn_to_zone(pfn, node);
+-	page = vmemmap_shared_tail_page(order, zone);
+-	if (!page)
+-		return -ENOMEM;
+-
+-	if (!pte_none(entry))
+-		return WARN_ON_ONCE(pte_page(entry) != page) ? -EOPNOTSUPP : 0;
+-
+-	/*
+-	 * During early vmemmap population, the shared tail vmemmap backing
+-	 * page is allocated from memblock before its struct page can safely
+-	 * participate in page refcounting. Therefore, no reference can be
+-	 * held for each shared PTE mapping, and the mappings must be unshared
+-	 * before the vmemmap is depopulated.
+-	 *
+-	 * Once slab is available, the shared backing page is allocated from
+-	 * the buddy allocator and can be refcounted. Hold one reference for
+-	 * each shared PTE mapping. The architecture vmemmap teardown drops
+-	 * the reference through __free_pages() when removing the mapping,
+-	 * preventing the backing page from being freed while it is shared.
+-	 *
+-	 * The backing page may be shared by enough PTE mappings to exhaust
+-	 * the positive range of its reference count. Stop populating the
+-	 * vmemmap if another reference cannot be acquired.
+-	 */
+-	if (slab_is_available() && !try_get_page(page))
+-		return -EOVERFLOW;
+-
+-	/* Map the shared tail page as read-only to catch illegal writes. */
+-	entry = pfn_pte(page_to_pfn(page), PAGE_KERNEL_RO);
+-	set_pte_at(&init_mm, addr, pte, entry);
+-
+-	return 0;
+-}
+-
+ static __meminit int vmemmap_pte_populate(pte_t *pte, unsigned long addr,
+ 		int node, struct vmem_altmap *altmap)
+ {
+diff --git a/mm/vmemmap-optimization.c b/mm/vmemmap-optimization.c
+index e893995e36285..6bcc9bfe803f3 100644
+--- a/mm/vmemmap-optimization.c
++++ b/mm/vmemmap-optimization.c
+@@ -6,15 +6,22 @@
+  *
+  * See Documentation/mm/vmemmap_dedup.rst
+  */
++#include <linux/memblock.h>
+ #include <linux/mmdebug.h>
++#include <linux/mmzone.h>
+ #include <linux/pagewalk.h>
+ #include <linux/pgalloc.h>
+ #include <linux/rwsem.h>
++#include <linux/slab.h>
+ #include <linux/vmemmap-optimization.h>
+ #include <linux/vmstat.h>
+ 
+ #include <asm/tlbflush.h>
+ 
++#include "internal.h"
++#include "mm_init.h"
++#include "sparse.h"
++
+ /**
+  * struct vmemmap_remap_walk - walk vmemmap page table
+  *
+@@ -33,8 +40,150 @@ struct vmemmap_remap_walk {
+ 	unsigned long		flags;
+ };
+ 
++#define VMEMMAP_OPTIMIZATION_NR_ORDERS	(MAX_FOLIO_ORDER - VMEMMAP_OPTIMIZATION_MIN_ORDER + 1)
++
+ DECLARE_RWSEM(vmemmap_remap_rwsem);
+ 
++static __ref struct page **vmemmap_tails(struct zone *zone)
++{
++	const size_t size = array_size(VMEMMAP_OPTIMIZATION_NR_ORDERS,
++				       sizeof(*zone->vmemmap_tails));
++	struct page **pages = READ_ONCE(zone->vmemmap_tails);
++
++	if (pages)
++		return pages;
++
++	pages = slab_is_available() ? kzalloc_objs(*pages, VMEMMAP_OPTIMIZATION_NR_ORDERS) :
++		memblock_alloc(size, __alignof__(*pages));
++	if (!pages)
++		return NULL;
++
++	if (cmpxchg(&zone->vmemmap_tails, NULL, pages) != NULL) {
++		if (slab_is_available())
++			kfree(pages);
++		else
++			memblock_free(pages, size);
++		pages = READ_ONCE(zone->vmemmap_tails);
++	}
++
++	return pages;
++}
++
++static inline void SetPageVmemmapOptimized(struct page *page)
++{
++	set_bit(PG_vmemmap_optimized, &page->flags.f);
++}
++
++struct page __ref *vmemmap_shared_tail_page(unsigned int order, struct zone *zone)
++{
++	const unsigned int idx = order - VMEMMAP_OPTIMIZATION_MIN_ORDER;
++	struct page *page, **pages;
++	void *addr;
++
++	if (WARN_ON_ONCE(idx >= VMEMMAP_OPTIMIZATION_NR_ORDERS))
++		return NULL;
++
++	pages = vmemmap_tails(zone);
++	if (!pages)
++		return NULL;
++
++	page = READ_ONCE(pages[idx]);
++	if (page)
++		return page;
++
++	addr = vmemmap_alloc_block(PAGE_SIZE, zone_to_nid(zone));
++	if (!addr)
++		return NULL;
++
++	for (int i = 0; i < PAGE_SIZE / sizeof(struct page); i++) {
++		page = (struct page *)addr + i;
++		memmap_init_page(page, zone_idx(zone), zone_to_nid(zone));
++		prep_compound_tail(page, NULL, order);
++	}
++	SetPageVmemmapOptimized((struct page *)addr);
++
++	page = virt_to_page(addr);
++	if (cmpxchg(&pages[idx], NULL, page) != NULL) {
++		if (slab_is_available())
++			__free_page(page);
++		else
++			memblock_free(addr, PAGE_SIZE);
++		page = READ_ONCE(pages[idx]);
++	}
++
++	return page;
++}
++
++void __meminit section_vmemmap_optimization_disable(unsigned long start,
++		unsigned long end)
++{
++	unsigned long pfn = page_to_pfn((struct page *)start);
++	unsigned long nr_pages = (end - start) / sizeof(struct page);
++	struct mem_section *section = __pfn_to_section(pfn);
++
++	if (nr_pages < PAGES_PER_SECTION) {
++		VM_WARN_ON_ONCE(section_vmemmap_optimizable(section));
++		return;
++	}
++
++	VM_WARN_ON_ONCE(!IS_ALIGNED(pfn, PAGES_PER_SECTION));
++	VM_WARN_ON_ONCE(nr_pages != PAGES_PER_SECTION);
++	section_set_compound_order(section, 0);
++}
++
++int __meminit vmemmap_optimizable_pte_populate(pte_t *pte, unsigned long addr,
++		int node)
++{
++	const unsigned long pfn = page_to_pfn((struct page *)addr);
++	const unsigned int order = pfn_to_section_compound_order(pfn);
++	pte_t entry = ptep_get(pte);
++	struct zone *zone;
++	struct page *page;
++
++	/*
++	 * Before slab is available, vmemmap optimization is used for early
++	 * system RAM, whose zone can be determined from the PFN.
++	 *
++	 * Once slab is available, only ZONE_DEVICE memory reaches this
++	 * optimized population path. Its zone span has not been initialized
++	 * while its vmemmap is being populated, so pfn_to_zone() cannot be
++	 * used. Obtain ZONE_DEVICE directly from the node instead.
++	 */
++	zone = slab_is_available() ? device_zone(node) : pfn_to_zone(pfn, node);
++	page = vmemmap_shared_tail_page(order, zone);
++	if (!page)
++		return -ENOMEM;
++
++	if (!pte_none(entry))
++		return WARN_ON_ONCE(pte_page(entry) != page) ? -EOPNOTSUPP : 0;
++
++	/*
++	 * During early vmemmap population, the shared tail vmemmap backing
++	 * page is allocated from memblock before its struct page can safely
++	 * participate in page refcounting. Therefore, no reference can be
++	 * held for each shared PTE mapping, and the mappings must be unshared
++	 * before the vmemmap is depopulated.
++	 *
++	 * Once slab is available, the shared backing page is allocated from
++	 * the buddy allocator and can be refcounted. Hold one reference for
++	 * each shared PTE mapping. The architecture vmemmap teardown drops
++	 * the reference through __free_pages() when removing the mapping,
++	 * preventing the backing page from being freed while it is shared.
++	 *
++	 * The backing page may be shared by enough PTE mappings to exhaust
++	 * the positive range of its reference count. Stop populating the
++	 * vmemmap if another reference cannot be acquired.
++	 */
++	if (slab_is_available() && !try_get_page(page))
++		return -EOVERFLOW;
++
++	/* Map the shared tail page as read-only to catch illegal writes. */
++	entry = pfn_pte(page_to_pfn(page), PAGE_KERNEL_RO);
++	set_pte_at(&init_mm, addr, pte, entry);
++
++	return 0;
++}
++
+ static int vmemmap_split_pmd(pmd_t *pmd, struct page *head, unsigned long start,
+ 			     struct vmemmap_remap_walk *walk)
+ {
+-- 
+2.47.3
+

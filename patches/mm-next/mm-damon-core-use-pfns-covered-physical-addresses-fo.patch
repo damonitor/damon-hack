@@ -1,0 +1,101 @@
+From: SJ Park <sj@kernel.org>
+Date: Wed, 9 Dec 2026 06:26:37 -0800
+Subject: [PATCH] mm/damon/core: use pfns covered physical addresses for
+ eligible_mem_bp
+
+Patch series "mm/damon: fix infinite folio walk loops from PHYS_PFN() info
+loss".
+
+The DAMON physical address space operation set and the core layer could
+have infinite loops under certain theoretical setups.  It requires the
+system to have different types for physical addresses and pfns.  For
+example, Physical Address Extension enabled 32-bit systems.  Users should
+also use DAMON with regions that have very high addresses that cannot be
+covered by pfns.
+
+The issue should be only rare as sane users ain't set such DAMON
+regions.  But the consequences, infinite loops, are bad.  Fix the
+problem by limiting DAMON code to use only pfns-covered addresses.
+
+Fix the issue in the core layer and the physical address space operation
+set, via patches 1 and 2, respectively.
+
+
+This patch (of 2):
+
+For DAMOS_QUOTA_NODE_ELIGIBLE_MEM_BP, damos_calc_eligible_bytes() walks
+folios of each region.  The walk start and end addresses are calculated
+entirely in the phys_addr_t.  To retrieve the folio in the loop, it
+converts the current walking address to pfn.  To advance to the next
+folio, the pfn is again converted to the physical address.
+
+In some systems, phys_addr_t and pfn may have different types.  For
+example, in 32bit systems having Physical Address Extension, phys_addr_t
+is 64 bits while pfns use 32bits (unsigned long).  In such systems,
+converting a high physical address to pfn may lose some information. The
+physical address that is converted back from the information-loss pfn
+could be lower than the original address.
+
+As a result, the walk loop can continue infinitely.  The user impact is
+bad.  From the user's perspective, DAMON stops doing the expected work.
+The kdamond fully consumes the assigned CPU.  The kdamond does not
+respond to any user request.  Users cannot stop the infinite loop, until
+the system is rebooted.  The issue is not likely to happen on real
+usages. The real users would not set such extremely high address
+regions, and test their setup before deploying to the production.
+
+Fix the issue by setting an upper limit of the physical addresses.  The
+limit is set to the highest address that pfn-based conversion can be
+done without the information loss.
+
+Link: https://lore.kernel.org/20261209142639.87202-1-sj@kernel.org
+Link: https://patch.msgid.link/20261209142639.87202-2-sj@kernel.org
+Fixes: 9138e27a3bc3 ("mm/damon: add node_eligible_mem_bp goal metric")
+Signed-off-by: SJ Park <sj@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Closes: https://sashiko.dev/#/bug/linux-05c97aa2-c84c-453e-936d-ddab87da4f5b
+Reviewed-by: Ravi Jonnalagadda <ravis.opensrc@gmail.com>
+Cc: <stable@vger.kernel.org> # 7.2.x
+
+ mm/damon/core.c |   15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+---
+ mm/damon/core.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index a1ac9cd65c330..c512e2affb952 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -3085,6 +3085,17 @@ static unsigned long damos_get_node_memcg_used_bp(
+ }
+ 
+ #ifdef CONFIG_DAMON_PADDR
++
++static phys_addr_t damon_phys_addr(unsigned long addr, unsigned long addr_unit)
++{
++	phys_addr_t pa;
++
++	pa = (phys_addr_t)addr * addr_unit;
++	if (sizeof(phys_addr_t) != sizeof(unsigned long))
++		pa = min(pa, PFN_PHYS(ULONG_MAX) - 1 + PAGE_SIZE);
++	return pa;
++}
++
+ /*
+  * damos_calc_eligible_bytes() - Calculate raw eligible bytes per node.
+  * @c:		The DAMON context.
+@@ -3116,8 +3127,8 @@ static phys_addr_t damos_calc_eligible_bytes(struct damon_ctx *c,
+ 				continue;
+ 
+ 			/* Convert from core address units to physical bytes */
+-			addr = (phys_addr_t)r->ar.start * c->addr_unit;
+-			end_addr = (phys_addr_t)r->ar.end * c->addr_unit;
++			addr = damon_phys_addr(r->ar.start, c->addr_unit);
++			end_addr = damon_phys_addr(r->ar.end, c->addr_unit);
+ 			while (addr < end_addr) {
+ 				struct folio *folio;
+ 				phys_addr_t folio_start, folio_end;
+-- 
+2.47.3
+

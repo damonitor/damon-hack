@@ -1,0 +1,121 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Tue, 8 Dec 2026 15:50:19 +0100
+Subject: [PATCH] mm/hugetlb: don't unshare PMDs without PMD table sharing
+
+When we split a hugetlb VMA, __split_vma() calls hugetlb_split()
+between vma_prepare() and vma_complete(), and hugetlb_split() unshares
+PMD tables in the PUD_SIZE interval surrounding the split address. When
+we register a hugetlb VMA with userfaultfd, hugetlb_unshare_all_pmds()
+unshares PMD tables in all PUD_SIZE intervals that the VMA fully covers.
+
+However, on ARM and PA-RISC, vma_prepare() takes flush_dcache_mmap_lock(),
+which is xa_lock_irq(), and hugetlb_unshare_pmds() calls
+mmu_notifier_invalidate_range_start(), which might sleep. On s390, user
+space can make ALIGN(vma->vm_start, PUD_SIZE) in hugetlb_unshare_all_pmds()
+overflow to 0.
+
+None of these architectures supports PMD table sharing, so there is
+nothing to unshare in the first place.
+
+Consequently, splitting a large shared hugetlb VMA on ARM or PA-RISC
+might sleep in atomic context, and registering a hugetlb VMA in the
+topmost PUD_SIZE interval with userfaultfd on s390x stalls for a long
+time with locks held. It doesn't make any sense to try unsharing.
+
+Let's fix it by returning early from hugetlb_unshare_pmds() if PMD table
+sharing is not supported.
+
+This has medium urgency, as unprivileged user space can stall the system
+for a long time on s390x.
+
+Link: https://patch.msgid.link/20261208-hugetlb_fixes_2-v3-27-c58829b0625c@kernel.org
+Fixes: 081056dc00a2 ("mm/hugetlb: unshare page tables during VMA split, not before")
+Fixes: 809cbe72ace8 ("mm/hugetlb: disable PMD sharing for UFFD missing mode")
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Oscar Salvador <osalvador@kernel.org>
+Cc: Hongfu Li <lihongfu@kylinos.cn>
+Cc: Jinmeng Zhou <jinmengzhou22@gmail.com>
+Cc: Mina Almasry <almasrymina@google.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Dave Airlie <airlied@redhat.com>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Andy Whitcroft <apw@canonical.com>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Guillaume Morin <guillaume@morinfr.org>
+Cc: Yang Shi <shy828301@gmail.com>
+Cc: James Houghton <jthoughton@google.com>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Sasha Levin <sashal@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Hongbo Li <lihongbo22@huawei.com>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Matthew Brost <matthew.brost@intel.com>
+Cc: Byungchul Park <byungchul@sk.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Andi Kleen <ak@linux.intel.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Joern Engel <joern@lazybastard.org>
+Cc: Aneesh Kumar K.V <aneesh.kumar@kernel.org>
+Cc: Gerd Hoffmann <kraxel@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Jiaqi Yan <jiaqiyan@google.com>
+Cc: "Ritesh Harjani (IBM)" <ritesh.list@gmail.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/hugetlb.c |    3 +++
+ 1 file changed, 3 insertions(+)
+---
+ mm/hugetlb.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 7339947830c2b..6e1f42c2fd859 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -7680,6 +7680,9 @@ static void hugetlb_unshare_pmds(struct vm_area_struct *vma,
+ 	spinlock_t *ptl;
+ 	pte_t *ptep;
+ 
++	if (!IS_ENABLED(CONFIG_HUGETLB_PMD_PAGE_TABLE_SHARING))
++		return;
++
+ 	if (!(vma->vm_flags & VM_MAYSHARE))
+ 		return;
+ 
+-- 
+2.47.3
+

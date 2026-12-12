@@ -1,0 +1,266 @@
+From: Chris Mason <mason@kernel.org>
+Date: Wed, 9 Dec 2026 17:00:14 -0500
+Subject: [PATCH] mm: make mm_count an atomic_long_t
+
+Once an mm_struct has more than 2^32 references, mmdrop() frees it while
+it's still in use.
+
+mm_count is a 32-bit atomic_t that mmgrab() doesn't check for overflow.
+Files like /proc/<pid>/mem hold a reference to the mm while open:
+
+    open 2^32 such files
+      proc_mem_open()
+        mmgrab()               /* mm_count wraps back to 1 */
+    close one of them
+      mem_release()
+        mmdrop()               /* mm_count drops to 0 */
+          __mmdrop()           /* frees the mm while it's in use */
+
+The fix used here is to widen mm_count to 64 bits on 64-bit kernels.
+
+Link: https://patch.msgid.link/20261209214808.21440-1-mason@kernel.org
+Fixes: 6d08f2c71397 ("proc: make sure mem_open() doesn't pin the target's memory")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Acked-by: Michal Hocko <mhocko@suse.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Jann Horn <jannh@google.com>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Oleg Nesterov <oleg@redhat.com>
+Cc: Kees Cook <kees@kernel.org>
+Cc: Peter Zijlstra <peterz@infradead.org>
+Cc: Ingo Molnar <mingo@redhat.com>
+Cc: Juri Lelli <juri.lelli@redhat.com>
+Cc: Vincent Guittot <vincent.guittot@linaro.org>
+Cc: Dietmar Eggemann <dietmar.eggemann@arm.com>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Benjamin Segall <bsegall@google.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Valentin Schneider <vschneid@redhat.com>
+Cc: K Prateek Nayak <kprateek.nayak@amd.com>
+Cc: Thomas Gleixner <tglx@kernel.org>
+Cc: Borislav Petkov <bp@alien8.de>
+Cc: Dave Hansen <dave.hansen@linux.intel.com>
+Cc: H. Peter Anvin <hpa@zytor.com>
+Cc: Ning Sun <ning.sun@intel.com>
+Cc: Ard Biesheuvel <ardb@kernel.org>
+Cc: Ilias Apalodimas <ilias.apalodimas@linaro.org>
+Cc: <stable@vger.kernel.org>
+
+ arch/x86/kernel/tboot.c    |    2 +-
+ drivers/firmware/efi/efi.c |    2 +-
+ fs/proc/task_nommu.c       |    4 ++--
+ include/linux/mm_types.h   |    5 ++++-
+ include/linux/sched/mm.h   |    8 ++++----
+ kernel/fork.c              |    2 +-
+ mm/debug.c                 |    4 ++--
+ mm/init-mm.c               |    2 +-
+ mm/mmap_lock.c             |    2 +-
+ mm/mmu_notifier.c          |    4 ++--
+ 10 files changed, 19 insertions(+), 16 deletions(-)
+---
+ arch/x86/kernel/tboot.c    | 2 +-
+ drivers/firmware/efi/efi.c | 2 +-
+ fs/proc/task_nommu.c       | 4 ++--
+ include/linux/mm_types.h   | 5 ++++-
+ include/linux/sched/mm.h   | 8 ++++----
+ kernel/fork.c              | 2 +-
+ mm/debug.c                 | 4 ++--
+ mm/init-mm.c               | 2 +-
+ mm/mmap_lock.c             | 2 +-
+ mm/mmu_notifier.c          | 4 ++--
+ 10 files changed, 19 insertions(+), 16 deletions(-)
+
+diff --git a/arch/x86/kernel/tboot.c b/arch/x86/kernel/tboot.c
+index 46b8f1f16676e..f60bf3a606c70 100644
+--- a/arch/x86/kernel/tboot.c
++++ b/arch/x86/kernel/tboot.c
+@@ -98,7 +98,7 @@ static struct mm_struct tboot_mm = {
+ 	.mm_mt          = MTREE_INIT_EXT(mm_mt, MM_MT_FLAGS, tboot_mm.mmap_lock),
+ 	.pgd            = swapper_pg_dir,
+ 	.mm_users       = ATOMIC_INIT(2),
+-	.mm_count       = ATOMIC_INIT(1),
++	.mm_count       = ATOMIC_LONG_INIT(1),
+ 	.write_protect_seq = SEQCNT_ZERO(tboot_mm.write_protect_seq),
+ 	MMAP_LOCK_INITIALIZER(init_mm)
+ 	.page_table_lock =  __SPIN_LOCK_UNLOCKED(init_mm.page_table_lock),
+diff --git a/drivers/firmware/efi/efi.c b/drivers/firmware/efi/efi.c
+index 355d4cb0404e6..40c4df39a28be 100644
+--- a/drivers/firmware/efi/efi.c
++++ b/drivers/firmware/efi/efi.c
+@@ -62,7 +62,7 @@ extern unsigned long primary_display_table;
+ struct mm_struct efi_mm = {
+ 	.mm_mt			= MTREE_INIT_EXT(mm_mt, MM_MT_FLAGS, efi_mm.mmap_lock),
+ 	.mm_users		= ATOMIC_INIT(2),
+-	.mm_count		= ATOMIC_INIT(1),
++	.mm_count		= ATOMIC_LONG_INIT(1),
+ 	.write_protect_seq      = SEQCNT_ZERO(efi_mm.write_protect_seq),
+ 	MMAP_LOCK_INITIALIZER(efi_mm)
+ 	.page_table_lock	= __SPIN_LOCK_UNLOCKED(efi_mm.page_table_lock),
+diff --git a/fs/proc/task_nommu.c b/fs/proc/task_nommu.c
+index d362919f4f688..6873040da5bac 100644
+--- a/fs/proc/task_nommu.c
++++ b/fs/proc/task_nommu.c
+@@ -37,7 +37,7 @@ void task_mem(struct seq_file *m, struct mm_struct *mm)
+ 			size = vma->vm_end - vma->vm_start;
+ 		}
+ 
+-		if (atomic_read(&mm->mm_count) > 1 ||
++		if (atomic_long_read(&mm->mm_count) > 1 ||
+ 		    is_nommu_shared_mapping(vma->vm_flags)) {
+ 			sbytes += size;
+ 		} else {
+@@ -47,7 +47,7 @@ void task_mem(struct seq_file *m, struct mm_struct *mm)
+ 		}
+ 	}
+ 
+-	if (atomic_read(&mm->mm_count) > 1)
++	if (atomic_long_read(&mm->mm_count) > 1)
+ 		sbytes += kobjsize(mm);
+ 	else
+ 		bytes += kobjsize(mm);
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+index 0062294120d7c..cd742c4dc5f39 100644
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1223,8 +1223,11 @@ struct mm_struct {
+ 			 *
+ 			 * Use mmgrab()/mmdrop() to modify. When this drops to
+ 			 * 0, the &struct mm_struct is freed.
++			 *
++			 * User space can take more references than fit in an
++			 * int, for example by opening files in /proc/<pid>/.
+ 			 */
+-			atomic_t mm_count;
++			atomic_long_t mm_count;
+ 		} ____cacheline_aligned_in_smp;
+ 
+ 		struct maple_tree mm_mt;
+diff --git a/include/linux/sched/mm.h b/include/linux/sched/mm.h
+index d7c6a942aa7e0..2e5ca2b4d61b4 100644
+--- a/include/linux/sched/mm.h
++++ b/include/linux/sched/mm.h
+@@ -34,7 +34,7 @@ extern struct mm_struct *mm_alloc(void);
+  */
+ static inline void mmgrab(struct mm_struct *mm)
+ {
+-	atomic_inc(&mm->mm_count);
++	atomic_long_inc(&mm->mm_count);
+ }
+ 
+ static inline void smp_mb__after_mmgrab(void)
+@@ -47,11 +47,11 @@ extern void __mmdrop(struct mm_struct *mm);
+ static inline void mmdrop(struct mm_struct *mm)
+ {
+ 	/*
+-	 * The implicit full barrier implied by atomic_dec_and_test() is
++	 * The implicit full barrier implied by atomic_long_dec_and_test() is
+ 	 * required by the membarrier system call before returning to
+ 	 * user-space, after storing to rq->curr.
+ 	 */
+-	if (unlikely(atomic_dec_and_test(&mm->mm_count)))
++	if (unlikely(atomic_long_dec_and_test(&mm->mm_count)))
+ 		__mmdrop(mm);
+ }
+ 
+@@ -74,7 +74,7 @@ static inline void __mmdrop_delayed(struct rcu_head *rhp)
+ static inline void mmdrop_sched(struct mm_struct *mm)
+ {
+ 	/* Provides a full memory barrier. See mmdrop() */
+-	if (atomic_dec_and_test(&mm->mm_count))
++	if (atomic_long_dec_and_test(&mm->mm_count))
+ 		call_rcu(&mm->delayed_drop, __mmdrop_delayed);
+ }
+ #else
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 6d7ca36f26117..e49df08f2d133 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1076,7 +1076,7 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p)
+ 	mt_init_flags(&mm->mm_mt, MM_MT_FLAGS);
+ 	mt_set_external_lock(&mm->mm_mt, &mm->mmap_lock);
+ 	atomic_set(&mm->mm_users, 1);
+-	atomic_set(&mm->mm_count, 1);
++	atomic_long_set(&mm->mm_count, 1);
+ 	seqcount_init(&mm->write_protect_seq);
+ 	mmap_init_lock(mm);
+ 	INIT_LIST_HEAD(&mm->mmlist);
+diff --git a/mm/debug.c b/mm/debug.c
+index 655e6bcc0e8d9..d000878154fec 100644
+--- a/mm/debug.c
++++ b/mm/debug.c
+@@ -172,7 +172,7 @@ void dump_mm(const struct mm_struct *mm)
+ {
+ 	pr_emerg("mm %px task_size %lu\n"
+ 		"mmap_base %lu mmap_legacy_base %lu\n"
+-		"pgd %px mm_users %d mm_count %d pgtables_bytes %lu map_count %d\n"
++		"pgd %px mm_users %d mm_count %ld pgtables_bytes %lu map_count %d\n"
+ 		"hiwater_rss %lx hiwater_vm %lx total_vm %lx locked_vm %lx\n"
+ 		"pinned_vm %llx data_vm %lx exec_vm %lx stack_vm %lx\n"
+ 		"start_code %lx end_code %lx start_data %lx end_data %lx\n"
+@@ -198,7 +198,7 @@ void dump_mm(const struct mm_struct *mm)
+ 		mm, mm->task_size,
+ 		mm->mmap_base, mm->mmap_legacy_base,
+ 		mm->pgd, atomic_read(&mm->mm_users),
+-		atomic_read(&mm->mm_count),
++		atomic_long_read(&mm->mm_count),
+ 		mm_pgtables_bytes(mm),
+ 		mm->map_count,
+ 		mm->hiwater_rss, mm->hiwater_vm, mm->total_vm, mm->locked_vm,
+diff --git a/mm/init-mm.c b/mm/init-mm.c
+index a1bb2c2d0284a..c48d3b1b0af65 100644
+--- a/mm/init-mm.c
++++ b/mm/init-mm.c
+@@ -33,7 +33,7 @@ struct mm_struct init_mm = {
+ 	.mm_mt		= MTREE_INIT_EXT(mm_mt, MM_MT_FLAGS, init_mm.mmap_lock),
+ 	.pgd		= swapper_pg_dir,
+ 	.mm_users	= ATOMIC_INIT(2),
+-	.mm_count	= ATOMIC_INIT(1),
++	.mm_count	= ATOMIC_LONG_INIT(1),
+ 	.write_protect_seq = SEQCNT_ZERO(init_mm.write_protect_seq),
+ 	MMAP_LOCK_INITIALIZER(init_mm)
+ 	.page_table_lock =  __SPIN_LOCK_UNLOCKED(init_mm.page_table_lock),
+diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
+index 456a30ff15fdf..cadd85b304eaa 100644
+--- a/mm/mmap_lock.c
++++ b/mm/mmap_lock.c
+@@ -569,7 +569,7 @@ static void mmdrop_async_fn(struct work_struct *work)
+ 
+ void mmdrop_async(struct mm_struct *mm)
+ {
+-	if (unlikely(atomic_dec_and_test(&mm->mm_count))) {
++	if (unlikely(atomic_long_dec_and_test(&mm->mm_count))) {
+ 		INIT_WORK(&mm->async_put_work, mmdrop_async_fn);
+ 		schedule_work(&mm->async_put_work);
+ 	}
+diff --git a/mm/mmu_notifier.c b/mm/mmu_notifier.c
+index a7bae5de5fedc..dbd179630bc86 100644
+--- a/mm/mmu_notifier.c
++++ b/mm/mmu_notifier.c
+@@ -852,7 +852,7 @@ void __mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
+ void mmu_notifier_unregister(struct mmu_notifier *subscription,
+ 			     struct mm_struct *mm)
+ {
+-	BUG_ON(atomic_read(&mm->mm_count) <= 0);
++	BUG_ON(atomic_long_read(&mm->mm_count) <= 0);
+ 
+ 	if (!hlist_unhashed(&subscription->hlist)) {
+ 		/*
+@@ -885,7 +885,7 @@ void mmu_notifier_unregister(struct mmu_notifier *subscription,
+ 	 */
+ 	synchronize_srcu(&srcu);
+ 
+-	BUG_ON(atomic_read(&mm->mm_count) <= 0);
++	BUG_ON(atomic_long_read(&mm->mm_count) <= 0);
+ 
+ 	mmdrop(mm);
+ }
+-- 
+2.47.3
+
