@@ -1,0 +1,62 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sat, 12 Dec 2026 14:25:00 -0800
+Subject: [PATCH] mm/mempolicy: fix MPOL_INTERLEAVE placement of vmalloc()
+ pages
+
+A task with an MPOL_INTERLEAVE policy does not get its vmalloc() pages
+interleaved.  A run of one-page vmalloc() calls puts nearly every page on
+the same node as the one before: in a test of 1000 calls on four nodes,
+962 of the 999 consecutive pairs were on the same node.  For a larger
+request, every node gets nr_pages / nodes pages and the nr_pages % nodes
+left over go one each to the nodes after il_prev, which are the same nodes
+every time.
+
+Since commit a06157804399 ("mm/vmalloc: request large order pages from
+buddy allocator") this is only the pages which vmalloc() could not get as
+part of a larger block.  Before that it was all of them.
+
+alloc_pages_bulk_interleave() calls interleave_nodes() once for each node
+of the policy, whatever the number of pages, so current->il_prev ends up
+where it started.  The nr_pages % nodes left-over pages go to the nodes
+which follow il_prev and they go there again in the next request.  Only an
+allocation elsewhere which moves il_prev changes that.
+
+Step il_prev on past the nodes which got one of the left-over pages.  That
+is where nr_pages single allocations would have left it, and it is what
+alloc_pages_bulk_weighted_interleave() does with its resume_node.
+
+Fixes: c00b6b961099 ("mm/vmalloc: introduce alloc_pages_bulk_array_mempolicy to accelerate memory allocation")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
+Cc: Rakie Kim <rakie.kim@sk.com>
+Cc: Ying Huang <ying.huang@linux.alibaba.com>
+Cc: Uladzislau Rezki <urezki@gmail.com>
+Cc: Vishal Moola (Oracle) <vishal.moola@gmail.com>
+---
+ mm/mempolicy.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/mm/mempolicy.c b/mm/mempolicy.c
+index 03974f08d3ae4..8d79e2bf368d3 100644
+--- a/mm/mempolicy.c
++++ b/mm/mempolicy.c
+@@ -2664,6 +2664,13 @@ static unsigned long alloc_pages_bulk_interleave(gfp_t gfp,
+ 		total_allocated += nr_allocated;
+ 	}
+ 
++	/*
++	 * The walk left il_prev where it began, so the same nodes would get
++	 * the extra pages every time.  Step past the ones which got them.
++	 */
++	for (i = nr_pages % nodes; i; i--)
++		interleave_nodes(pol);
++
+ 	return total_allocated;
+ }
+ 
+-- 
+2.47.3
+

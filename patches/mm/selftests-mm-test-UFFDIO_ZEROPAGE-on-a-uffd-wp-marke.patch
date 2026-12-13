@@ -1,0 +1,99 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sat, 12 Dec 2026 01:25:00 -0800
+Subject: [PATCH] selftests/mm: test UFFDIO_ZEROPAGE on a uffd-wp marker
+
+Add wp-marker-zeropage to uffd-unit-tests.  On a range registered
+MISSING|WP it write-protects an unpopulated page, which leaves a uffd-wp
+marker, then resolves it with UFFDIO_ZEROPAGE as a monitor would for a
+MISSING fault there.  The ioctl must succeed, the page must read as zero
+and pagemap must still show it write-protected.
+
+It runs on anonymous memory with UFFD_FEATURE_WP_UNPOPULATED.  Without
+"userfaultfd: let UFFDIO_ZEROPAGE fill a uffd-wp marker" it fails with
+-EEXIST.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Shuah Khan <shuah@kernel.org>
+Cc: Pavel V. Panteleev <panteleev_p@mcst.ru>
+---
+ tools/testing/selftests/mm/uffd-unit-tests.c | 52 ++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/tools/testing/selftests/mm/uffd-unit-tests.c b/tools/testing/selftests/mm/uffd-unit-tests.c
+index 0707343b5a9d0..ebd6ff516b907 100644
+--- a/tools/testing/selftests/mm/uffd-unit-tests.c
++++ b/tools/testing/selftests/mm/uffd-unit-tests.c
+@@ -404,6 +404,51 @@ static void uffd_wp_unpopulated_test(uffd_global_test_opts_t *gopts, uffd_test_a
+ 	uffd_test_pass();
+ }
+ 
++/*
++ * A monitor resolves a MISSING fault on a uffd-wp marker with
++ * UFFDIO_ZEROPAGE.  If that fails with -EEXIST the fault is retried
++ * forever, so it must fill the page and keep the write protection.
++ */
++static void uffd_wp_marker_zeropage_test(uffd_global_test_opts_t *gopts,
++					 uffd_test_args_t *args)
++{
++	struct uffdio_zeropage zeropage = { 0 };
++	uint64_t value;
++	int pagemap_fd;
++
++	if (uffd_register(gopts->uffd, gopts->area_dst, gopts->page_size,
++			  true, true, false))
++		err("register failed");
++
++	pagemap_fd = pagemap_open();
++
++	wp_range(gopts->uffd, ptr_to_u64(gopts->area_dst), gopts->page_size, true);
++	value = pagemap_get_entry(pagemap_fd, gopts->area_dst);
++	pagemap_check_wp(value, true);
++
++	zeropage.range.start = ptr_to_u64(gopts->area_dst);
++	zeropage.range.len = gopts->page_size;
++	if (ioctl(gopts->uffd, UFFDIO_ZEROPAGE, &zeropage)) {
++		uffd_test_fail("UFFDIO_ZEROPAGE on a uffd-wp marker: %"PRId64,
++			       (int64_t)zeropage.zeropage);
++		goto out;
++	}
++
++	value = pagemap_get_entry(pagemap_fd, gopts->area_dst);
++	if (!(value & PM_UFFD_WP)) {
++		uffd_test_fail("uffd-wp bit lost");
++		goto out;
++	}
++	if (*(volatile char *)gopts->area_dst) {
++		uffd_test_fail("page is not zero");
++		goto out;
++	}
++
++	uffd_test_pass();
++out:
++	close(pagemap_fd);
++}
++
+ struct wp_copy_args {
+ 	uffd_global_test_opts_t *gopts;
+ 	char *src;
+@@ -2750,6 +2795,13 @@ uffd_test_case_t uffd_tests[] = {
+ 		.uffd_feature_required =
+ 		UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_WP_UNPOPULATED,
+ 	},
++	{
++		.name = "wp-marker-zeropage",
++		.uffd_fn = uffd_wp_marker_zeropage_test,
++		.mem_targets = MEM_ANON,
++		.uffd_feature_required =
++		UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_WP_UNPOPULATED,
++	},
+ 	{
+ 		.name = "wp-copy-reregister",
+ 		.uffd_fn = uffd_wp_copy_reregister_test,
+-- 
+2.47.3
+

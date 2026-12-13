@@ -1,0 +1,86 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sat, 12 Dec 2026 19:30:00 -0800
+Subject: [PATCH] alloc_tag: do not remove /proc/allocinfo with the codetag
+ lock held
+
+If loading a module makes memory allocation profiling shut itself down,
+the module loader waits forever for a process reading /proc/allocinfo, and
+that reader waits for the module loader.  Root can hit this, as the file
+is mode 0400.  The failed load and every later module load or unload then
+hang.  The shutdown happens when a module's tags need an alignment
+alloc_tag cannot index, when there are too many tags for the page flag
+bits, or when memory for the tags cannot be populated.
+
+load_module() runs with the codetag mod_lock held for write, and its
+failure paths call shutdown_mem_profiling(true), which calls
+remove_proc_entry().  That waits for every process still inside the file's
+handlers:
+
+  CPU0 (insmod)                       CPU1 (cat /proc/allocinfo)
+  codetag_module_init()
+    down_write(&cttype->mod_lock)
+                                      proc_reg_read_iter()
+                                        seq_read_iter()
+                                          allocinfo_start()
+                                            down_read(&mod_lock) [blocks]
+    load_module()
+      reserve_module_tags()
+        shutdown_mem_profiling(true)
+          remove_proc_entry() [waits for CPU1]
+
+Do the removal from a work item, so that it runs after the module loader
+has dropped the lock.  The static key is still disabled at once, and
+mem_profiling_support is still cleared at once, so a second shutdown
+queues nothing.
+
+Fixes: 4835f747d3ed ("alloc_tag: support for page allocation tag compression")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Hao Ge <hao.ge@linux.dev>
+---
+ mm/alloc_tag.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/mm/alloc_tag.c b/mm/alloc_tag.c
+index 5483b7439cf95..43ffd04202fd7 100644
+--- a/mm/alloc_tag.c
++++ b/mm/alloc_tag.c
+@@ -18,6 +18,7 @@
+ #include <linux/string_choices.h>
+ #include <linux/string_helpers.h>
+ #include <linux/vmalloc.h>
++#include <linux/workqueue.h>
+ #include <linux/kmemleak.h>
+ #include <uapi/linux/alloc_tag.h>
+ 
+@@ -793,6 +794,18 @@ void pgalloc_tag_swap(struct folio *new, struct folio *old)
+ 	put_page_tag_ref(handle_new);
+ }
+ 
++/*
++ * remove_proc_entry() waits for readers of the file, and a reader can be
++ * waiting for the codetag lock which the caller of shutdown_mem_profiling()
++ * may hold.
++ */
++static void remove_allocinfo_file(struct work_struct *work)
++{
++	remove_proc_entry(ALLOCINFO_FILE_NAME, NULL);
++}
++
++static DECLARE_WORK(remove_allocinfo_work, remove_allocinfo_file);
++
+ static void shutdown_mem_profiling(bool remove_file)
+ {
+ 	if (mem_alloc_profiling_enabled())
+@@ -802,7 +815,7 @@ static void shutdown_mem_profiling(bool remove_file)
+ 		return;
+ 
+ 	if (remove_file)
+-		remove_proc_entry(ALLOCINFO_FILE_NAME, NULL);
++		schedule_work(&remove_allocinfo_work);
+ 	mem_profiling_support = false;
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,104 @@
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Thu, 10 Dec 2026 12:56:08 +0100
+Subject: [PATCH] mm/sparse-vmemmap: honor page-table allocation orders
+
+The early sparse-vmemmap page-table path allocates one base page at
+every level. Architectures whose intermediate tables occupy a
+higher-order allocation cannot use this path even when they provide
+initialization hooks.
+
+Pass the required order to vmemmap_pgtable_alloc(), use it for the
+allocation size and alignment, and initialize P4D tables like the lower
+levels. Runtime allocation continues to use the standard page-table
+allocators once slab is available.
+
+Link: https://patch.msgid.link/20261210115613.2684136-3-hca@linux.ibm.com
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Signed-off-by: Heiko Carstens <hca@linux.ibm.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Tested-by: Heiko Carstens <hca@linux.ibm.com>
+Acked-by: Qi Zheng <qi.zheng@linux.dev>
+Tested-by: Luiz Capitulino (Red Hat) <luiz.capitulino@linux.dev>
+  Link: https://lore.kernel.org/ca8e0c31-6035-465c-b7d0-a4b770cc5b1b@linux.dev
+Cc: Oscar Salvador <osalvador@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Vasily Gorbik <gor@linux.ibm.com>
+Cc: Alexander Gordeev <agordeev@linux.ibm.com>
+Cc: Christian Borntraeger <borntraeger@linux.ibm.com>
+Cc: Sven Schnelle <svens@linux.ibm.com>
+Cc: Gerald Schaefer <gerald.schaefer@linux.ibm.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Arnd Bergmann <arnd@arndb.de>
+Cc: Lance Yang <lance.yang@linux.dev>
+Cc: Qi Zheng <arch0.zheng@gmail.com>
+
+ mm/sparse-vmemmap.c |   18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+---
+ mm/sparse-vmemmap.c | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/mm/sparse-vmemmap.c b/mm/sparse-vmemmap.c
+index 47cb895723a03..19beb32746587 100644
+--- a/mm/sparse-vmemmap.c
++++ b/mm/sparse-vmemmap.c
+@@ -173,12 +173,11 @@ static __meminit int vmemmap_pte_populate(pte_t *pte, unsigned long addr,
+ 	return 0;
+ }
+ 
+-static __ref void *vmemmap_pgtable_alloc(int node)
++static __ref void *vmemmap_pgtable_alloc(unsigned int order, int node)
+ {
+-	void *pgtable = memblock_alloc_try_nid(PAGE_SIZE, PAGE_SIZE,
+-					       __pa(MAX_DMA_ADDRESS),
+-					       MEMBLOCK_ALLOC_NOLEAKTRACE,
+-					       node);
++	phys_addr_t size = PAGE_SIZE << order;
++	void *pgtable = memblock_alloc_try_nid(size, size, __pa(MAX_DMA_ADDRESS),
++					       MEMBLOCK_ALLOC_NOLEAKTRACE, node);
+ 	if (!pgtable)
+ 		panic("Failed to allocate page table for vmemmap\n");
+ 
+@@ -191,7 +190,7 @@ static __meminit pte_t *vmemmap_pmd_populate(pmd_t *pmd, unsigned long addr, int
+ 		return pte_alloc_kernel(pmd, addr);
+ 
+ 	if (pmd_none(*pmd)) {
+-		pte_t *pte = vmemmap_pgtable_alloc(node);
++		pte_t *pte = vmemmap_pgtable_alloc(0, node);
+ 
+ 		kernel_pte_init(pte);
+ 		pmd_populate_kernel(&init_mm, pmd, pte);
+@@ -210,7 +209,7 @@ static __meminit pmd_t *vmemmap_pud_populate(pud_t *pud, unsigned long addr, int
+ 			if (!pmd)
+ 				return NULL;
+ 		} else {
+-			pmd = vmemmap_pgtable_alloc(node);
++			pmd = vmemmap_pgtable_alloc(PMD_TABLE_ORDER, node);
+ 			pmd_init(pmd);
+ 		}
+ 
+@@ -231,7 +230,7 @@ static __meminit pud_t *vmemmap_p4d_populate(p4d_t *p4d, unsigned long addr, int
+ 			if (!pud)
+ 				return NULL;
+ 		} else {
+-			pud = vmemmap_pgtable_alloc(node);
++			pud = vmemmap_pgtable_alloc(PUD_TABLE_ORDER, node);
+ 			pud_init(pud);
+ 		}
+ 
+@@ -252,7 +251,8 @@ static __meminit p4d_t *vmemmap_pgd_populate(pgd_t *pgd, unsigned long addr, int
+ 			if (!p4d)
+ 				return NULL;
+ 		} else {
+-			p4d = vmemmap_pgtable_alloc(node);
++			p4d = vmemmap_pgtable_alloc(P4D_TABLE_ORDER, node);
++			p4d_init(p4d);
+ 		}
+ 
+ 		smp_wmb(); /* See comment in pmd_install(). */
+-- 
+2.47.3
+
