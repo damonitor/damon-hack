@@ -1,0 +1,44 @@
+From: liujinlong <liujinlong@kylinos.cn>
+Date: Mon, 14 Dec 2026 16:16:42 +0800
+Subject: [PATCH] mm/damon/core: fix 32-bit overflow in age weighted average
+
+damon_merge_two_regions() computes the size-weighted average of the ages
+of the two regions being merged.  The multiplication is done in unsigned
+long, so on 32-bit systems it overflows once age times the region size
+exceeds 2^32.  age grows by one every aggregation interval, so with the
+default 100 ms interval and regions of about 200 MB this takes only a
+few seconds.
+
+The merged region then gets a wrong age.
+
+Use div64_u64() with u64 intermediates for the calculation.
+
+Link: https://patch.msgid.link/20261214081643.3788770-5-liujinlong176@163.com
+Fixes: fda504fade7f ("mm/damon/core: account age of target regions")
+Cc: Andrew Morton <akpm@linux-foundation.org>
+Cc: Enze Li <enze.li@linux.dev>
+Cc: Aveline Noir <jm5905938@gmail.com>
+Cc: liujinlong <liujinlong@kylinos.cn>
+Signed-off-by: liujinlong <liujinlong@kylinos.cn>
+Signed-off-by: SJ Park <sj@kernel.org>
+---
+ mm/damon/core.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index 1cacaadbf497d..410b175b3c7c4 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -4084,7 +4084,8 @@ static void damon_merge_two_regions(struct damon_ctx *ctx,
+ 
+ 	l->nr_accesses = div64_u64((u64)l->nr_accesses * sz_l +
+ 			(u64)r->nr_accesses * sz_r, sz_l + sz_r);
+-	l->age = (l->age * sz_l + r->age * sz_r) / (sz_l + sz_r);
++	l->age = div64_u64((u64)l->age * sz_l +
++			(u64)r->age * sz_r, sz_l + sz_r);
+ 	l->ar.end = r->ar.end;
+ 
+ 	i = 0;
+-- 
+2.47.3
+

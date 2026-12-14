@@ -1,0 +1,81 @@
+From: liujinlong <liujinlong@kylinos.cn>
+Date: Mon, 14 Dec 2026 16:16:40 +0800
+Subject: [PATCH] mm/damon/core: fix 32-bit overflow in intervals score
+
+damon_get_intervals_score() accumulates the access events of the regions
+by multiplying each region size by the number of aggregation samples, in
+unsigned long.  The product exceeds 2^32 once a region is larger than
+about 200 MB, with the default 20 samples per aggregation interval.
+
+The wrapped counts make the score wrong, so the auto-tuning selects the
+next monitoring interval from values that do not match the access
+pattern.
+
+Accumulate in u64.  Calculate the target access events and the score in
+the way mult_frac() does, by splitting the division into the quotient
+and the remainder.  div64_u64_rem() and div64_u64() are used instead of
+mult_frac() itself, because mult_frac() would do 64-bit divisions that
+32-bit builds cannot link.
+
+Neither max_access_events * goal_bp nor access_events * 10000 is
+calculated, since both can exceed 64 bits on large systems.  The score
+is calculated as the quotient times 10000 plus the score of the
+remainder, and the latter is again split into two steps of multiplying
+by 100, so that no product exceeds 64 bits unless the target access
+events exceed U64_MAX / 100.
+
+Link: https://patch.msgid.link/20261214081643.3788770-3-liujinlong176@163.com
+Fixes: f04b0fedbe71 ("mm/damon/core: implement intervals auto-tuning")
+Cc: Andrew Morton <akpm@linux-foundation.org>
+Cc: Enze Li <enze.li@linux.dev>
+Cc: Aveline Noir <jm5905938@gmail.com>
+Cc: liujinlong <liujinlong@kylinos.cn>
+Signed-off-by: liujinlong <liujinlong@kylinos.cn>
+Signed-off-by: SJ Park <sj@kernel.org>
+---
+ mm/damon/core.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index dc0d62ee7c05d..b476b56bd49de 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -2815,20 +2815,29 @@ static unsigned long damon_get_intervals_score(struct damon_ctx *c)
+ {
+ 	struct damon_target *t;
+ 	struct damon_region *r;
+-	unsigned long sz_region, max_access_events = 0, access_events = 0;
+-	unsigned long target_access_events;
++	unsigned long sz_region;
++	u64 max_access_events = 0, access_events = 0;
++	u64 target_access_events, score, quotient, remainder;
+ 	unsigned long goal_bp = c->attrs.intervals_goal.access_bp;
+ 
+ 	damon_for_each_target(t, c) {
+ 		damon_for_each_region(r, t) {
+ 			sz_region = damon_sz_region(r);
+-			max_access_events += sz_region * c->attrs.aggr_samples;
+-			access_events += sz_region * r->nr_accesses;
++			max_access_events += (u64)sz_region * c->attrs.aggr_samples;
++			access_events += (u64)sz_region * r->nr_accesses;
+ 		}
+ 	}
+-	target_access_events = max_access_events * goal_bp / 10000;
++	target_access_events = div64_u64_rem(max_access_events, 10000,
++					     &remainder);
++	target_access_events = target_access_events * goal_bp +
++		div64_u64(remainder * goal_bp, 10000);
+ 	target_access_events = target_access_events ? : 1;
+-	return mult_frac(access_events, 10000, target_access_events);
++	score = div64_u64_rem(access_events, target_access_events,
++			      &remainder);
++	quotient = div64_u64_rem(remainder * 100, target_access_events,
++				 &remainder);
++	return score * 10000 + quotient * 100 +
++		div64_u64(remainder * 100, target_access_events);
+ }
+ 
+ static unsigned long damon_feed_loop_next_input(unsigned long last_input,
+-- 
+2.47.3
+

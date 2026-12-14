@@ -1,0 +1,58 @@
+From: liujinlong <liujinlong@kylinos.cn>
+Date: Mon, 14 Dec 2026 16:16:39 +0800
+Subject: [PATCH] mm/damon/core: fix 32-bit overflow in age conversion
+
+Patch series "mm/damon/core: fix 32-bit overflow in monitoring
+calculations", v4.
+
+Several monitoring calculations in mm/damon/core.c multiply values in
+unsigned long, which is 32 bits on 32-bit architectures.  The products
+overflow with the default parameters, producing incorrect results for
+region age tracking, interval auto-tuning, and the weighted averages
+computed when merging regions.
+
+The five fixes are independent, but address the same class of 32-bit
+overflow.  The divisions use div64_u64() and div64_u64_rem(), which
+32-bit builds can link, and the intervals score is calculated in the way
+mult_frac() does, so that no intermediate product needs to exceed 64
+bits on both 32-bit and 64-bit builds.
+
+This patch (of 5):
+
+damon_age_for_new_attrs() converts a region age from the old aggregation
+interval to the new one.  The multiplication is done in unsigned long,
+which is 32 bits wide on 32-bit systems, so it overflows once age times
+the old aggregation interval exceeds 2^32.  With the default 100 ms
+aggregation interval this happens after about 72 minutes of monitoring.
+
+The converted age wraps, so region merging after an attributes change
+works on wrong ages.
+
+Multiply in u64 and use div64_u64() for the division, which avoids the
+32-bit __udivdi3 helper.
+
+Link: https://lore.kernel.org/20261214081643.3788770-1-liujinlong176@163.com
+Link: https://patch.msgid.link/20261214081643.3788770-2-liujinlong176@163.com
+Fixes: 2f5bef5a590b ("mm/damon/core: update monitoring results for new monitoring attributes")
+Signed-off-by: liujinlong <liujinlong@kylinos.cn>
+---
+ mm/damon/core.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index 0376d84fdf2a3..dc0d62ee7c05d 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -1081,7 +1081,8 @@ static bool damon_attrs_equals(const struct damon_attrs *attrs1,
+ static unsigned int damon_age_for_new_attrs(unsigned int age,
+ 		struct damon_attrs *old_attrs, struct damon_attrs *new_attrs)
+ {
+-	return age * old_attrs->aggr_interval / new_attrs->aggr_interval;
++	return div64_u64((u64)age * old_attrs->aggr_interval,
++			new_attrs->aggr_interval);
+ }
+ 
+ /* convert sample ratio in bp (per 10,000) to count */
+-- 
+2.47.3
+
