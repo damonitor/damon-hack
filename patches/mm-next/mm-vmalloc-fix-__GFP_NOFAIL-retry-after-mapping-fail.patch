@@ -1,0 +1,58 @@
+From: "Uladzislau Rezki (Sony)" <urezki@gmail.com>
+Date: Sun, 13 Dec 2026 19:16:35 +0100
+Subject: [PATCH] mm/vmalloc: fix __GFP_NOFAIL retry after mapping failure
+
+__vmap_pages_range() may fail during installing PTEs.  When __GFP_NOFAIL
+is specified, the attempt is retried without clearing the PTEs left in the
+previous attempt.
+
+The problem is that the next attempt will trigger a kernel splat if PTEs
+have been partially installed within the mapping range, the
+__vmap_pages_range() fails and the retry loop never makes progress.
+
+This can be reproduced with a map fault injection:
+
+<snip>
+...
+WARNING: mm/vmalloc.c:586 at vmap_pages_range_noflush_walk
+CPU: 33 PID: 2091 Comm: vmalloc_test/36
+...
+<snip>
+
+Fix this by calling vunmap_range() to clear the mapping, flush the caches
+and TLB before retrying.
+
+Link: https://patch.msgid.link/20261213181635.2596444-1-urezki@gmail.com
+Fixes: 9376130c390a ("mm/vmalloc: add support for __GFP_NOFAIL")
+Signed-off-by: Uladzislau Rezki (Sony) <urezki@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Baoquan He <baoquan.he@linux.dev>
+Reviewed-by: Hao Ge <hao.ge@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+
+ mm/vmalloc.c |    5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+---
+ mm/vmalloc.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/mm/vmalloc.c b/mm/vmalloc.c
+index ad519419664b4..03ebac479ce77 100644
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -4153,8 +4153,11 @@ static void *__vmalloc_area_node(struct vm_struct *area, gfp_t gfp_mask,
+ 	do {
+ 		ret = __vmap_pages_range(addr, addr + size, prot, area->pages,
+ 				page_shift, nested_gfp);
+-		if (nofail && (ret < 0))
++		if (nofail && (ret < 0)) {
++			/* Remove PTEs before next repeat. */
++			vunmap_range(addr, addr + size);
+ 			schedule_timeout_uninterruptible(1);
++		}
+ 	} while (nofail && (ret < 0));
+ 	memalloc_restore_scope(flags);
+ 
+-- 
+2.47.3
+

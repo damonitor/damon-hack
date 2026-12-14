@@ -1,0 +1,45 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sat, 12 Dec 2026 16:20:00 -0800
+Subject: [PATCH] mm/zsmalloc: pin the module once its movable_ops are
+ registered
+
+Unloading zsmalloc while compaction holds an isolated zsmalloc page can
+crash the kernel.  zs_exit() unregisters zsmalloc's movable_ops, and then
+putback_movable_ops_page() and migrate_movable_ops_page() call through a
+NULL zsmalloc_movable_ops.  An isolated page can outlive its zspage and
+its pool (zs_page_migrate() has a TODO about that), so unloading zram
+first is no protection.
+
+This needs root, and the unload must land in the short time for which
+compaction holds an isolated page.  Nobody has reported it.
+
+Take a module reference once the ops are registered, so that rmmod of
+zsmalloc fails with -EBUSY.  The cost is that zsmalloc cannot be removed
+again after it has been loaded.
+
+Fixes: 053c8ebe74f7 ("mm/migrate: fix NULL movable_ops if CONFIG_ZSMALLOC=m")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Sergey Senozhatsky <senozhatsky@chromium.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Huacai Chen <chenhuacai@kernel.org>
+Cc: Minchan Kim <minchan@kernel.org>
+---
+ mm/zsmalloc.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
+index f263bd2b8d468..d50c0c249b6f0 100644
+--- a/mm/zsmalloc.c
++++ b/mm/zsmalloc.c
+@@ -2376,6 +2376,8 @@ static int __init zs_init(void)
+ 		zs_destroy_caches();
+ 		return rc;
+ 	}
++	/* A page isolated for compaction can outlive this module's ops */
++	__module_get(THIS_MODULE);
+ #endif
+ 	zs_stat_init();
+ 	return 0;
+-- 
+2.47.3
+

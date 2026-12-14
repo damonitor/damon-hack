@@ -1,0 +1,45 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Sat, 12 Dec 2026 22:40:00 -0800
+Subject: [PATCH] kernfs: clear SB_POSIXACL on new superblocks
+
+On a cgroup hierarchy mounted with MS_POSIXACL, "mkdir foo" with umask 022
+makes a world-writable (0777) cgroup instead of a 0755 one, so any local
+user can create cgroups beneath it.
+
+The VFS leaves the umask to filesystems which say they support POSIX ACLs.
+kernfs has none, but keeps SB_POSIXACL if mount(2) passes it.  Clear it.
+
+The flag also makes listxattr on cgroup v1, cgroup2 and sysfs list
+system.posix_acl_access and system.posix_acl_default, whose getxattr
+then returns ENODATA.  With it cleared they are not listed and getxattr
+returns EOPNOTSUPP, as on a mount without MS_POSIXACL.
+
+Nobody is known to mount cgroups with MS_POSIXACL, so this is mostly a
+correctness lets-reflect-reality fix.  A kernfs patch of mine has a
+(correct) assertion for this which goes splat in testing and I don't want
+to remove it!
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+---
+ fs/kernfs/mount.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/fs/kernfs/mount.c b/fs/kernfs/mount.c
+index a0be784bfb064..e39202926f422 100644
+--- a/fs/kernfs/mount.c
++++ b/fs/kernfs/mount.c
+@@ -300,6 +300,8 @@ static int kernfs_fill_super(struct super_block *sb, struct kernfs_fs_context *k
+ 	info->sb = sb;
+ 	/* Userspace would break if executables or devices appear on sysfs */
+ 	sb->s_iflags |= SB_I_NOEXEC | SB_I_NODEV;
++	/* No ACLs here, and with SB_POSIXACL the VFS skips the umask */
++	sb->s_flags &= ~SB_POSIXACL;
+ 	sb->s_blocksize = PAGE_SIZE;
+ 	sb->s_blocksize_bits = PAGE_SHIFT;
+ 	sb->s_magic = kfc->magic;
+-- 
+2.47.3
+

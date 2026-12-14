@@ -1,0 +1,79 @@
+From: "Barry Song (Xiaomi)" <baohua@kernel.org>
+Date: Mon, 14 Dec 2026 14:35:48 +0800
+Subject: [PATCH] mm/mglru: allow drained aging at extreme swappiness under
+ higher pressure
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Drained aging is currently disabled at extreme swappiness values to avoid
+aging the unpreferred type unnecessarily.  However, this can prevent aging
+in some corner cases:
+
+- At swappiness=0, a parent memcg with no file folios may receive file
+  folios through reparenting.
+- At swappiness=200, GFP_NOIO reclaim may still have a scan budget for
+  file folios, but drained aging remains disabled.
+
+Allow drained aging at extreme swappiness once reclaim priority drops
+below AGING_PRIORITY.  This preserves the existing behavior under low
+reclaim pressure while allowing aging to make progress under higher
+pressure.
+
+Link: https://patch.msgid.link/20261214073223.78788-1-baohua@kernel.org
+Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Kunwu Chan <kunwu.chan@gmail.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Michal Koutný <mkoutny@suse.com>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Ridong Chen <ridong.chen@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+
+ mm/vmscan.c |   10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+---
+ mm/vmscan.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index f86a66cb89bfc..6dd70ee192253 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -5497,12 +5497,12 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+ 	bool need_rotate = false, should_age = false, retried = false;
+ 	int swappiness = get_swappiness(lruvec, sc);
+ 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+-	/*
+-	 * Avoid aging the lagging, unpreferred type at extreme swappiness;
+-	 * rely on imbalanced aging once priority reaches AGING_PRIORITY
+-	 */
++	bool extreme_swappiness = swappiness <= MIN_SWAPPINESS + 1 ||
++				  swappiness >= MAX_SWAPPINESS;
++
++	/* Defer drained aging at extreme swappiness until pressure increases */
+ 	bool allow_drained_age = sc->priority < DEF_PRIORITY &&
+-		swappiness > MIN_SWAPPINESS + 1 && swappiness < MAX_SWAPPINESS;
++		(!extreme_swappiness || sc->priority <= AGING_PRIORITY);
+ 
+ 	/*
+ 	 * Proactive reclaim initiated by userspace for anonymous memory only.
+-- 
+2.47.3
+

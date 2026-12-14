@@ -1,0 +1,81 @@
+From: Chris Mason <mason@kernel.org>
+Date: Sat, 12 Dec 2026 17:19:33 +0800
+Subject: [PATCH] mm/mglru: reset the Bloom filter under mm_list->lock to avoid
+ a memory leak
+
+reset_bloom_filter() leaks a Bloom filter if two page table walkers race
+to allocate it for the same lruvec.
+
+iterate_mm_list() picks the first walker of an iteration under
+mm_list->lock, but that walker calls reset_bloom_filter() after dropping
+the lock.  lru_gen_del_mm() can move mm_state->head back to &mm_list->fifo
+in between, which makes the next walker the first one too:
+
+    walker 1                          walker 2
+    ========                          ========
+    iterate_mm_list()
+      spin_lock(&mm_list->lock)
+      first = true
+      spin_unlock(&mm_list->lock)
+      reset_bloom_filter()
+        filters[gen] == NULL
+                                      iterate_mm_list()
+                                        first = true
+                                        reset_bloom_filter()
+                                          filters[gen] == NULL
+                                          filters[gen] = bitmap_zalloc()
+        filters[gen] = bitmap_zalloc()
+
+Nothing points to walker 2's filter after that, so it is never freed.
+
+The fix used here is to call reset_bloom_filter() before dropping
+mm_list->lock.
+
+[baohua@kernel.org: Clarify the patch title to highlight the memory leak]
+Link: https://patch.msgid.link/20261212091933.58467-1-baohua@kernel.org
+Fixes: 7f63cf2d9b9b ("mm: Multi-gen LRU: remove wait_event_killable()")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Baoquan He <baoquan.he@linux.dev>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Yu Zhao <yuzhao@google.com>
+Cc: Kalesh Singh <kaleshsingh@google.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/vmscan.c |    4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+---
+ mm/vmscan.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 6dd70ee192253..d4f7ddce9b7e0 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -3418,11 +3418,11 @@ static bool iterate_mm_list(struct lru_gen_mm_walk *walk, struct mm_struct **ite
+ 	if (*iter || last)
+ 		reset_mm_stats(walk, last);
+ 
+-	spin_unlock(&mm_list->lock);
+-
+ 	if (mm && first)
+ 		reset_bloom_filter(mm_state, walk->seq + 1);
+ 
++	spin_unlock(&mm_list->lock);
++
+ 	if (*iter)
+ 		mmdrop(*iter);
+ 
+-- 
+2.47.3
+
