@@ -1,0 +1,91 @@
+From: Michal Hocko <mhocko@suse.com>
+Date: Mon, 14 Dec 2026 14:42:57 +0100
+Subject: [PATCH] mm, oom: move MMF_OOM_SKIP after page table releasing in
+ exit_mmap
+
+OOM victim could have consumed quite a lot of memory through page tables
+and those are currently released after we set MMF_OOM_SKIP in the
+exit_mmap path.  If the memory consumed through the address space is not
+sufficient to recover from the OOM (e.g.  most of it is shared memory
+etc.) then we could go after another oom victim even though page tables
+could have released enough memory to prevent from that.
+
+Move MMF_OOM_SKIP in exit_mmap path after page tables freeing to capture
+as much memory as possible to be released.  We need to wait for RCU
+callbacks to see that memory freed.
+
+In order to prevent oom reaper or process_mrelease to stumble over freed
+page tables they are checking MMF_OOM_SKIP under mmap_lock for read which
+is synchronized with MMF_OOM_SKIP set under exclusive lock after page
+tables are freed.
+
+The move is safe from the forward progress POV too because oom_reaper will
+run concurrently in case the exit path gets stuck and also if RCU
+callbacks are not making forward progress for whatever reason and it will
+bail out by setting MMF_OOM_SKIP.  Up until exit_mmap takes the exclusive
+mmap_lock they will cooperate in releasing the address space.  We are
+going to see less memory freed by the oom reaper because it cannot tear
+down page tables directly but that should be acceptable.  Please note that
+the reaper execution is delayed so the freeing should be typically done
+the exit path.
+
+Link: https://patch.msgid.link/20261214134257.37706-1-mhocko@kernel.org
+Signed-off-by: Michal Hocko <mhocko@suse.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Ben Gardon <bgardon@google.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Paul E. McKenney <paulmck@kernel.org>
+
+ mm/mmap.c |   18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+---
+ mm/mmap.c | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 43e2a1ede9b84..e8de640b9fb18 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1314,19 +1314,11 @@ void exit_mmap(struct mm_struct *mm)
+ 	/* Use ULONG_MAX here to ensure all VMAs in the mm are unmapped */
+ 	unmap_vmas(&tlb, &unmap);
+ 
+-	/*
+-	 * Free the memory before marking MMF_OOM_SKIP so a re-triggered OOM
+-	 * killer will only skip this mm if it's already freed all it can.
+-	 */
++	/* Free batched pages during unmap_vmas ASAP for oom victims */
+ 	if (mm_is_oom_victim(mm))
+ 		tlb_flush_mmu(&tlb);
+ 	mmap_read_unlock(mm);
+ 
+-	/*
+-	 * Set MMF_OOM_SKIP to hide this task from the oom killer/reaper
+-	 * because the memory has been already unmapped.
+-	 */
+-	mm_flags_set(MMF_OOM_SKIP, mm);
+ 	mmap_write_lock(mm);
+ 	unmap.mm_wr_locked = true;
+ 	mt_clear_in_rcu(&mm->mm_mt);
+@@ -1334,6 +1326,14 @@ void exit_mmap(struct mm_struct *mm)
+ 	free_pgtables(&tlb, &unmap);
+ 	tlb_finish_mmu(&tlb);
+ 
++	/*
++	 * Free the memory before marking MMF_OOM_SKIP so a re-triggered OOM
++	 * killer will only skip this mm if it's already freed all it can.
++	 */
++	if (mm_is_oom_victim(mm) && !mm_flags_test(MMF_OOM_SKIP, mm))
++		rcu_barrier();
++	mm_flags_set(MMF_OOM_SKIP, mm);
++
+ 	/*
+ 	 * Walk the list again, actually closing and freeing it, with preemption
+ 	 * enabled, without holding any MM locks besides the unreachable
+-- 
+2.47.3
+

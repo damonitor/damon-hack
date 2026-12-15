@@ -1,7 +1,6 @@
 From: Chris Mason <mason@kernel.org>
-Date: Sat, 12 Dec 2026 17:19:33 +0800
-Subject: [PATCH] mm/mglru: reset the Bloom filter under mm_list->lock to avoid
- a memory leak
+Date: Tue, 15 Dec 2026 04:08:39 +0800
+Subject: [PATCH] mm/mglru: fix a potential memory leak in reset_bloom_filter()
 
 reset_bloom_filter() leaks a Bloom filter if two page table walkers race
 to allocate it for the same lruvec.
@@ -28,54 +27,61 @@ in between, which makes the next walker the first one too:
 
 Nothing points to walker 2's filter after that, so it is never freed.
 
-The fix used here is to call reset_bloom_filter() before dropping
-mm_list->lock.
+Fix the race by using cmpxchg() to install the newly allocated Bloom
+filter and bitmap_free() to free it if another walker has already
+installed one.
 
-[baohua@kernel.org: Clarify the patch title to highlight the memory leak]
-Link: https://patch.msgid.link/20261212091933.58467-1-baohua@kernel.org
+[baohua@kernel.org: Changed the title and implemented Kairui's suggested fix using cmpxchg() and bitmap_free()]
+Link: https://patch.msgid.link/20261214200839.47372-1-baohua@kernel.org
 Fixes: 7f63cf2d9b9b ("mm: Multi-gen LRU: remove wait_event_killable()")
 Signed-off-by: Chris Mason <mason@kernel.org>
 Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
 Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: Kairui Song <ryncsn@gmail.com>
 Reviewed-by: Baoquan He <baoquan.he@linux.dev>
 Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Acked-by: Qi Zheng <qi.zheng@linux.dev>
 Cc: Kairui Song <kasong@tencent.com>
-Cc: Johannes Weiner <hannes@cmpxchg.org>
-Cc: Michal Hocko <mhocko@kernel.org>
-Cc: Qi Zheng <qi.zheng@linux.dev>
-Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Axel Rasmussen <axelrasmussen@google.com>
-Cc: Yuanchu Xie <yuanchu@google.com>
-Cc: Wei Xu <weixugc@google.com>
-Cc: Yu Zhao <yuzhao@google.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Kalesh Singh <kaleshsingh@google.com>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Yu Zhao <yuzhao@google.com>
 Cc: <stable@vger.kernel.org>
 
- mm/vmscan.c |    4 ++--
- 1 file changed, 2 insertions(+), 2 deletions(-)
+ mm/vmscan.c |    5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
 ---
- mm/vmscan.c | 4 ++--
- 1 file changed, 2 insertions(+), 2 deletions(-)
+ mm/vmscan.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
 
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 6dd70ee192253..d4f7ddce9b7e0 100644
+index 6dd70ee192253..ca2b39ccb1f35 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -3418,11 +3418,11 @@ static bool iterate_mm_list(struct lru_gen_mm_walk *walk, struct mm_struct **ite
- 	if (*iter || last)
- 		reset_mm_stats(walk, last);
+@@ -3170,7 +3170,7 @@ static void reset_bloom_filter(struct lru_gen_mm_state *mm_state, unsigned long
+ 	unsigned long *filter;
+ 	int gen = filter_gen_from_seq(seq);
  
--	spin_unlock(&mm_list->lock);
--
- 	if (mm && first)
- 		reset_bloom_filter(mm_state, walk->seq + 1);
+-	filter = mm_state->filters[gen];
++	filter = READ_ONCE(mm_state->filters[gen]);
+ 	if (filter) {
+ 		bitmap_clear(filter, 0, BIT(BLOOM_FILTER_SHIFT));
+ 		return;
+@@ -3178,7 +3178,8 @@ static void reset_bloom_filter(struct lru_gen_mm_state *mm_state, unsigned long
  
-+	spin_unlock(&mm_list->lock);
-+
- 	if (*iter)
- 		mmdrop(*iter);
+ 	filter = bitmap_zalloc(BIT(BLOOM_FILTER_SHIFT),
+ 			       __GFP_HIGH | __GFP_NOMEMALLOC | __GFP_NOWARN);
+-	WRITE_ONCE(mm_state->filters[gen], filter);
++	if (filter && cmpxchg(&mm_state->filters[gen], NULL, filter))
++		bitmap_free(filter);
+ }
  
+ /******************************************************************************
 -- 
 2.47.3
 
