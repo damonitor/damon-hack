@@ -1,0 +1,66 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Tue, 15 Dec 2026 15:47:37 +0000
+Subject: [PATCH] mm/madvise: don't hold zapped pages over a uffd wait
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+madvise() opens one mmu_gather for the whole call, so pages zapped from
+earlier VMAs can still be batched in it when MADV_DONTNEED or MADV_FREE
+reaches a VMA whose userfaultfd has UFFD_FEATURE_EVENT_REMOVE set.
+
+userfaultfd_remove() then drops the mmap lock and sleeps until the
+monitor reads the event, and until then those pages are not freed.
+
+Flush the gather before calling userfaultfd_remove() on a uffd-armed VMA.
+
+Link: https://patch.msgid.link/20261215-some-more-ai-fixes-v1-3-e6449ef993cc@kernel.org
+Fixes: 43c4cfde7e37 ("mm/madvise: batch tlb flushes for MADV_DONTNEED[_LOCKED]")
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Jérôme Glisse <jglisse@redhat.com>
+Cc: Felix Kuehling <felix.kuehling@amd.com>
+Cc: Alex Sierra <alex.sierra@amd.com>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: SJ Park <sj@kernel.org>
+Cc: Josef Bacik <josef@toxicpanda.com>
+
+ mm/madvise.c |    4 ++++
+ 1 file changed, 4 insertions(+)
+---
+ mm/madvise.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/madvise.c b/mm/madvise.c
+index ff6486573e835..7ea95cb18c96d 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -967,6 +967,10 @@ static long madvise_dontneed_free(struct madvise_behavior *madv_behavior)
+ 	if (range->start == range->end)
+ 		return 0;
+ 
++	/* Don't hold on to zapped pages while waiting on the uffd monitor. */
++	if (userfaultfd_armed(madv_behavior->vma))
++		tlb_flush_mmu(madv_behavior->tlb);
++
+ 	if (!userfaultfd_remove(madv_behavior->vma, range->start, range->end)) {
+ 		struct vm_area_struct *vma;
+ 
+-- 
+2.47.3
+

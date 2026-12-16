@@ -1,0 +1,179 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Tue, 15 Dec 2026 16:46:04 +0000
+Subject: [PATCH] mm/mincore: use correct swap entry for large swapped out
+ shmem folios
+
+A swapped out large shmem folio is stored in the page cache as a single
+multi-index entry, which however contains the swap entry of its first page
+only.
+
+mincore_page() as a result incorrectly looks up this entry for every page
+in the folio's range and checks the swap cache for the first entry only,
+thus misreporting residency.
+
+This is an issue as the swap cache may contain only some of the folio's
+pages if it is partially swapped in.
+
+For instance, madvise(..., MADV_WILLNEED) could read in only the first page
+of a folio, after which mincore() reports the entire range as resident.
+
+Fix this by introducing shmem_swap_entry() and using it in mincore_page().
+
+This function looks up the entry and its order under the i_pages lock and
+offsets the swap entry to that of the page at the specified index.
+
+While here, de-duplicate shmem swap sub-entry lookup with
+shmem_swapin_folio() in shmem_swap_sub_entry().
+
+Link: https://patch.msgid.link/20261215-fix-mincore-large-shmem-swap-v2-1-c962f32550d3@kernel.org
+Fixes: 809bc86517cc ("mm: shmem: support large folio swap out")
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+Closes: https://lore.kernel.org/all/20261206042154.2023282-1-hang.zhengyang1010@gmail.com/
+Reviewed-by: Rik van Riel <riel@surriel.com>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: <stable@vger.kernel.org>
+
+ include/linux/shmem_fs.h |    1
+ mm/mincore.c             |    5 ++
+ mm/shmem.c               |   66 ++++++++++++++++++++++++++++++++++---
+ 3 files changed, 66 insertions(+), 6 deletions(-)
+---
+ include/linux/shmem_fs.h |  1 +
+ mm/mincore.c             |  5 ++-
+ mm/shmem.c               | 66 +++++++++++++++++++++++++++++++++++++---
+ 3 files changed, 66 insertions(+), 6 deletions(-)
+
+diff --git a/include/linux/shmem_fs.h b/include/linux/shmem_fs.h
+index f89b4b1511332..fecdc466a6146 100644
+--- a/include/linux/shmem_fs.h
++++ b/include/linux/shmem_fs.h
+@@ -171,6 +171,7 @@ static inline void shmem_uncharge(struct inode *inode, long pages)
+ #endif
+ extern unsigned long shmem_partial_swap_usage(struct address_space *mapping,
+ 						pgoff_t start, pgoff_t end);
++softleaf_t shmem_swap_entry(struct address_space *mapping, pgoff_t index);
+ 
+ /* Flag allocation requirements to shmem_get_folio */
+ enum sgp_type {
+diff --git a/mm/mincore.c b/mm/mincore.c
+index 0fe50f8a7e629..1e4e8ab3bc573 100644
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -107,9 +107,12 @@ static unsigned char mincore_page(struct address_space *mapping, pgoff_t index)
+ 		return 0;
+ 
+ 	if (xa_is_value(folio)) {
++		softleaf_t entry;
++
+ 		if (!shmem_mapping(mapping))
+ 			return 0;
+-		return mincore_swap(radix_to_swp_entry(folio), true);
++		entry = shmem_swap_entry(mapping, index);
++		return mincore_swap(entry, true);
+ 	}
+ 	present = folio_test_uptodate(folio);
+ 	folio_put(folio);
+diff --git a/mm/shmem.c b/mm/shmem.c
+index eba2a22af9a05..3996cf4fcb084 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1238,6 +1238,66 @@ static bool shmem_free_swap(struct address_space *mapping,
+ 	return nr_pages;
+ }
+ 
++/*
++ * A large swap entry is that of the first page in its range, so if index points
++ * to the middle of it, offset it to get the sub entry.
++ */
++static softleaf_t shmem_swap_sub_entry(softleaf_t swap, pgoff_t index,
++		int order)
++{
++	pgoff_t offset;
++
++	if (!order)
++		return swap;
++
++	offset = index - round_down(index, 1 << order);
++	return swp_entry(swp_type(swap), swp_offset(swap) + offset);
++}
++
++/* Get raw softleaf entry at specified index, and the order of the entry. */
++static softleaf_t __shmem_softleaf_entry(struct address_space *mapping,
++		pgoff_t index, int *order)
++{
++	softleaf_t softleaf = softleaf_mk_none();
++	XA_STATE(xas, &mapping->i_pages, index);
++	void *entry;
++
++	*order = 0;
++
++	xas_lock_irq(&xas);
++	entry = xas_load(&xas);
++	if (xa_is_value(entry)) {
++		softleaf = radix_to_swp_entry(entry);
++		*order = xas_get_order(&xas);
++	}
++	xas_unlock_irq(&xas);
++
++	return softleaf;
++}
++
++/**
++ * shmem_swap_entry() - Look up the softleaf entry backing a page of a
++ * swapped out shmem mapping.
++ * @mapping: The shmem mapping.
++ * @index: The page offset within @mapping.
++ *
++ * Large swapped-out folios comprise single entries in the mapping spanning the
++ * folio's range, so account for this by offsetting into the entry as necessary.
++ *
++ * Return: The swap entry of the page at @index, a swapin-error marker if one is
++ * present there, or an empty entry if it is not swapped out.
++ */
++softleaf_t shmem_swap_entry(struct address_space *mapping, pgoff_t index)
++{
++	int order;
++	const softleaf_t entry = __shmem_softleaf_entry(mapping, index, &order);
++
++	if (!softleaf_is_swap(entry))
++		return entry;
++
++	return shmem_swap_sub_entry(entry, index, order);
++}
++
+ /*
+  * Determine (in bytes) how many of the shmem object's pages mapped by the
+  * given offsets are swapped out.
+@@ -2538,7 +2598,6 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 	struct swap_info_struct *si;
+ 	struct folio *folio = NULL;
+ 	int error, nr_pages, order;
+-	pgoff_t offset;
+ 
+ 	VM_BUG_ON(!*foliop || !xa_is_value(*foliop));
+ 	index_entry = radix_to_swp_entry(*foliop);
+@@ -2562,10 +2621,7 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 	}
+ 
+ 	/* index may point to the middle of a large entry, get the sub entry */
+-	if (order) {
+-		offset = index - round_down(index, 1 << order);
+-		swap = swp_entry(swp_type(swap), swp_offset(swap) + offset);
+-	}
++	swap = shmem_swap_sub_entry(swap, index, order);
+ 
+ 	/* Look it up and read it in.. */
+ 	folio = swap_cache_get_folio(swap);
+-- 
+2.47.3
+
