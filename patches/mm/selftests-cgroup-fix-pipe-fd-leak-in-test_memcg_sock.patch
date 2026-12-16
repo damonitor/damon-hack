@@ -1,0 +1,69 @@
+From: Jin Huang <studyjinhuang@gmail.com>
+Date: Wed, 9 Dec 2026 18:01:25 -0700
+Subject: [PATCH] selftests: cgroup: fix pipe fd leak in test_memcg_sock()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+test_memcg_sock() creates a pipe for each tcp_server child it starts,
+through which the child reports whether it could set up its listening
+socket.  Two error paths jump to cleanup without closing that pipe:
+
+- if cg_run_nowait() fails, both ends of the pipe are leaked;
+- if the report cannot be read, e.g. because the child exited or was
+  killed before writing it, the read end is leaked.
+
+The leaked fds stay open until test_memcontrol exits.
+
+Close the remaining pipe ends on both error paths.
+
+Link: https://patch.msgid.link/20261210010125.723547-1-studyjinhuang@gmail.com
+Fixes: 5f8f019380b8 ("selftests: cgroup/memcontrol: add basic test for socket accounting")
+Signed-off-by: Jin Huang <studyjinhuang@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/#/bug/linux-fe34da2e-65ed-4efa-8c39-30afefad3e4b
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Acked-by: Tejun Heo <tj@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Michal Koutný <mkoutny@suse.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: <stable@vger.kernel.org>
+
+ tools/testing/selftests/cgroup/test_memcontrol.c |    9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+---
+ tools/testing/selftests/cgroup/test_memcontrol.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/cgroup/test_memcontrol.c b/tools/testing/selftests/cgroup/test_memcontrol.c
+index 7aa87c6dfe507..dc25e1c16ce87 100644
+--- a/tools/testing/selftests/cgroup/test_memcontrol.c
++++ b/tools/testing/selftests/cgroup/test_memcontrol.c
+@@ -1449,12 +1449,17 @@ static int test_memcg_sock(const char *root)
+ 		port = args.port = 1000 + rand() % 60000;
+ 
+ 		pid = cg_run_nowait(memcg, tcp_server, &args);
+-		if (pid < 0)
++		if (pid < 0) {
++			close(args.ctl[0]);
++			close(args.ctl[1]);
+ 			goto cleanup;
++		}
+ 
+ 		close(args.ctl[1]);
+-		if (read(args.ctl[0], &err, sizeof(err)) != sizeof(err))
++		if (read(args.ctl[0], &err, sizeof(err)) != sizeof(err)) {
++			close(args.ctl[0]);
+ 			goto cleanup;
++		}
+ 		close(args.ctl[0]);
+ 
+ 		/* Skip if address family not supported by protocol */
+-- 
+2.47.3
+

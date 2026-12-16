@@ -1,0 +1,68 @@
+From: Chris Mason <mason@kernel.org>
+Date: Tue, 15 Dec 2026 15:47:36 +0000
+Subject: [PATCH] mm/mlock: don't mlock ZONE_DEVICE folios
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+mlock_pte_range() skips device-private entries and ZONE_DEVICE folios
+for both mlock() and munlock(), but mlock_vma_folio() only checks
+VMA_LOCKED_BIT.
+
+So when a folio in an mlocked VMA is migrated to device memory,
+remove_migration_pte() mlocks the device folio via rmap and nothing ever
+munlocks it, leaving NR_MLOCK too high.
+
+Fix this by skipping ZONE_DEVICE folios in mlock_vma_folio() too.
+
+[ljs@kernel.org: drop documentation change, trim commit message]
+Link: https://patch.msgid.link/20261215-some-more-ai-fixes-v1-2-e6449ef993cc@kernel.org
+Fixes: a5430dda8a3a ("mm/migrate: support un-addressable ZONE_DEVICE page in migration")
+Fixes: 3218f8712d6b ("mm: handling Non-LRU pages returned by vm_normal_pages")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Alistair Popple <apopple@nvidia.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Jérôme Glisse <jglisse@redhat.com>
+Cc: Felix Kuehling <felix.kuehling@amd.com>
+Cc: Alex Sierra <alex.sierra@amd.com>
+Cc: SJ Park <sj@kernel.org>
+Cc: Josef Bacik <josef@toxicpanda.com>
+
+ mm/internal.h |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+---
+ mm/internal.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/internal.h b/mm/internal.h
+index 8942e57744a96..0538966403e41 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1019,7 +1019,8 @@ void mlock_folio(struct folio *folio);
+ static inline void mlock_vma_folio(struct folio *folio,
+ 				struct vm_area_struct *vma)
+ {
+-	if (vma_test(vma, VMA_LOCKED_BIT))
++	/* As with mlock_pte_range(), ZONE_DEVICE folios are never mlocked. */
++	if (vma_test(vma, VMA_LOCKED_BIT) && !folio_is_zone_device(folio))
+ 		mlock_folio(folio);
+ }
+ 
+-- 
+2.47.3
+

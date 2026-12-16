@@ -2,31 +2,33 @@ From: "Barry Song (Xiaomi)" <baohua@kernel.org>
 Date: Sun, 15 Nov 2026 04:07:58 +0800
 Subject: [PATCH] mm/mglru: run aging when one type is drained
 
-We may have remaining scan budget for anon or file but no folios
-in populatable generations to scan. In this case, `scan_folios()`
-may repeatedly scan that type without making progress, even when
-the other type still has populatable folios.
+We may have remaining scan budget for anon or file but no folios in
+populatable generations to scan.  In this case, `scan_folios()` may
+repeatedly scan that type without making progress, even when the other
+type still has populatable folios.
 
 Run aging when a type is drained to make more folios available for
-reclaim. This also helps honor the scan budget distribution
-determined by swappiness.
+reclaim.  This also helps honor the scan budget distribution determined by
+swappiness.
 
-Move aging after eviction to detect a lack of scan progress and
-avoid unnecessary aging when eviction can still make progress.
+Move aging after eviction to detect a lack of scan progress and avoid
+unnecessary aging when eviction can still make progress.
 
 To avoid excessive aging, allow drained aging only once per
-`try_to_shrink_lruvec()` invocation. Also skip drained aging if
-another reclaimer has advanced `max_seq` during eviction.
+`try_to_shrink_lruvec()` invocation.  Also skip drained aging if another
+reclaimer has advanced `max_seq` during eviction.
 
-At extreme swappiness values such as 1 and 200, reclaim initially
-focuses on the preferred type. Rely on imbalanced aging once
-`sc->priority` reaches `DEF_PRIORITY / 2`, rather than triggering
-drained aging for the unpreferred type. This avoids unnecessary
-aging and has shown better performance in testing.
+At extreme swappiness values such as 1 and 200, reclaim initially focuses
+on the preferred type.  Rely on imbalanced aging once `sc->priority`
+reaches `DEF_PRIORITY / 2`, rather than triggering drained aging for the
+unpreferred type.  This avoids unnecessary aging and has shown better
+performance in testing.
 
-If `evict_folio_lists()` returns zero, retry eviction once if
-`max_seq` has advanced since the aging decision.
+If `evict_folio_lists()` returns zero, retry eviction once if `max_seq`
+has advanced since the aging decision.
 
+[baohua@kernel.org: address Sashiko issues]
+  Link: https://patch.msgid.link/20261114214438.70148-1-baohua@kernel.org
 Link: https://patch.msgid.link/20261114200803.23129-12-baohua@kernel.org
 Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -54,17 +56,27 @@ Cc: Bo Zhang <zhangbo56@xiaomi.com>
 Cc: Hui Zhu <zhuhui@kylinos.cn>
 Cc: Siddharth Chintamaneni <sidchintamaneni@gmail.com>
 
- mm/vmscan.c |   49 +++++++++++++++++++++++++++++++++++++------------
- 1 file changed, 37 insertions(+), 12 deletions(-)
+ mm/vmscan.c |   52 ++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 40 insertions(+), 12 deletions(-)
 ---
- mm/vmscan.c | 49 +++++++++++++++++++++++++++++++++++++------------
- 1 file changed, 37 insertions(+), 12 deletions(-)
+ mm/vmscan.c | 52 ++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 40 insertions(+), 12 deletions(-)
 
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 3d1c70e1bd360..2936fab0f87cf 100644
+index 3d1c70e1bd360..68114e2ec2580 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -5176,7 +5176,8 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
+@@ -4790,6 +4790,9 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 		seq = lrugen->max_seq;
+ 
+ 	seq = lruvec_populated_min_seq(lruvec, type, sc->reclaim_idx + 1, seq);
++	if (seq < lrugen->min_seq[type])
++		return 0;
++
+ 	*scanned_seq = seq;
+ 	gen = lru_gen_from_seq(seq);
+ 	max_gen = lru_gen_from_seq(max_seq);
+@@ -5176,7 +5179,8 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
  }
  
  static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
@@ -74,7 +86,7 @@ index 3d1c70e1bd360..2936fab0f87cf 100644
  {
  	int type;
  	unsigned long batch, scanned, total_scanned = 0;
-@@ -5192,6 +5193,8 @@ static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
+@@ -5192,6 +5196,8 @@ static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
  		batch = min(nr_to_scan[type], max_batch);
  		scanned = evict_folios(batch, lruvec, sc, type, swappiness);
  
@@ -83,7 +95,7 @@ index 3d1c70e1bd360..2936fab0f87cf 100644
  		nr_to_scan[type] -= min(nr_to_scan[type], scanned);
  		total_scanned += scanned;
  	}
-@@ -5207,9 +5210,15 @@ static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
+@@ -5207,9 +5213,15 @@ static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
  static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  {
  	unsigned long nr[ANON_AND_FILE];
@@ -100,7 +112,7 @@ index 3d1c70e1bd360..2936fab0f87cf 100644
  
  	/*
  	 * Proactive reclaim initiated by userspace for anonymous memory only.
-@@ -5227,22 +5236,17 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5227,22 +5239,17 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  	lru_gen_prepare_scan(lruvec, sc, memcg, swappiness, nr);
  
  	while (nr[LRU_GEN_ANON] > 0 || nr[LRU_GEN_FILE] > 0) {
@@ -127,7 +139,7 @@ index 3d1c70e1bd360..2936fab0f87cf 100644
  
  		if (should_abort_scan(lruvec, sc))
  			break;
-@@ -5254,6 +5258,27 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5254,6 +5261,27 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  		if (root_reclaim(sc) && should_age)
  			break;
  
@@ -147,7 +159,7 @@ index 3d1c70e1bd360..2936fab0f87cf 100644
 +
 +		if (!scanned) {
 +			/* Retry once if aging advanced max_seq */
-+			if (retried || new_seq == READ_ONCE(lruvec->lrugen.max_seq))
++			if (retried || max_seq == READ_ONCE(lruvec->lrugen.max_seq))
 +				break;
 +			retried = true;
 +		}
@@ -155,7 +167,7 @@ index 3d1c70e1bd360..2936fab0f87cf 100644
  		cond_resched();
  	}
  
-@@ -5886,7 +5911,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
+@@ -5886,7 +5914,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
  		lru_gen_balance_scan(lruvec, swappiness,
  				     nr_to_reclaim - sc->nr_reclaimed, nr_to_scan);
  
