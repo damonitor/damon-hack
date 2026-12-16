@@ -1,0 +1,73 @@
+From: Chris Down <chris@chrisdown.name>
+Date: Sun, 13 Dec 2026 20:26:52 +0100
+Subject: [PATCH] memcg: mark the CSS_DYING read in memcg_is_dying() as a data
+ race
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+While working on another patch series I found that freeing memory
+charged to a memcg while it goes offline can
+
+    BUG: KCSAN: data-race in css_killed_work_fn / mod_memcg_state.part.0
+
+    write to 0xffff8ab1c029df4c of 4 bytes by task 87 on cpu 0:
+     css_killed_work_fn+0x76/0x320
+     process_one_work+0x59c/0xc50
+
+    read to 0xffff8ab1c029df4c of 4 bytes by task 161 on cpu 1:
+     mod_memcg_state.part.0+0x66/0x460
+     uncharge_batch+0x17d/0x2d0
+     __mem_cgroup_uncharge+0x64/0x90
+     __folio_put+0x12f/0x220
+     anon_pipe_put_page+0x15e/0x170
+     anon_pipe_read+0x2b6/0x6c0
+
+    value changed: 0x00000012 -> 0x00000014
+
+get_non_dying_memcg_start() and __lruvec_get_live() check it under
+rcu_read_lock(), and CSS_DYING is set at least a grace period before the
+memcg is reparented, so that doesn't matter.
+
+Other callers only use it to stop retrying a limit write, reclaim, etc
+once the cgroup is being removed so it doesn't matter.
+
+Link: https://patch.msgid.link/801e4a5faf956d31f851f91f11804f0f85534c93.1797189982.git.chris@chrisdown.name
+Signed-off-by: Chris Down <chris@chrisdown.name>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Roman Gushchin <roman@kernel.org>
+Reviewed-by: Hui Zhu <zhuhu@kylinos.cn>
+Acked-by: Michal Hocko <mhocko@suse.com>
+Reviewed-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Michal Koutný <mkoutny@suse.com>
+Cc: Hui Zhu <hui.zhu@linux.dev>
+
+ include/linux/memcontrol.h |    3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+---
+ include/linux/memcontrol.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 968789451035d..e585069775521 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -571,7 +571,8 @@ static inline bool mem_cgroup_disabled(void)
+ 
+ static inline bool memcg_is_dying(struct mem_cgroup *memcg)
+ {
+-	return memcg ? css_is_dying(&memcg->css) : false;
++	/* lockless, callers must be able to cope with seeing CSS_DYING late */
++	return memcg ? data_race(css_is_dying(&memcg->css)) : false;
+ }
+ 
+ static inline void mem_cgroup_protection(const struct mem_cgroup *root,
+-- 
+2.47.3
+

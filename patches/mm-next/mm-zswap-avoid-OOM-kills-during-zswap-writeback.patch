@@ -1,0 +1,107 @@
+From: Yosry Ahmed <yosry@kernel.org>
+Date: Wed, 9 Dec 2026 19:47:16 +0000
+Subject: [PATCH] mm: zswap: avoid OOM kills during zswap writeback
+
+Zswap writeback allocates a folio in the swap cache, decompresses the
+previously stored page into it, and then writes it out to the backing swap
+device.  The allocated folio is charged to the memory cgroup that the page
+was originally swapped out from.
+
+As the folio allocation uses GFP_KERNEL, the allocation can trigger the
+OOM killer if reclaim fails.  This could lead to an idle cgroup getting an
+OOM kill somewhat randomly due to a task in a different cgroup invoking
+zswap writeback.  This is possible in the limit-based writeback worker as
+well as non-reclaim shrinker paths like drop_caches, which unlike normal
+reclaim do not run with PF_MEMALLOC and therefore do not force the cgroup
+charge.
+
+Use __GFP_NORETRY | __GFP_NOWARN when allocating a folio in the writeback
+path, similar to readahead_gfp_mask(), to avoid invoking the OOM killer.
+To avoid the LRU walk hammering on memory cgroups that hit their limits,
+return LRU_STOP from shrink_memcg_cb() to stop the walk on -ENOMEM.
+
+zswap_writeback_entry() currently mistakenly returns -ENOMEM if a zswap
+entry was already invalidated, which would unnecessarily halt the LRU
+walk.  Return -ENOENT instead.
+
+Link: https://patch.msgid.link/20261209194716.661271-1-yosry@kernel.org
+Fixes: 4c6355b25e8b ("mm: memcontrol: charge swapin pages on instantiation")
+Signed-off-by: Yosry Ahmed <yosry@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Chris Mason <mason@kernel.org>
+Suggested-by: Nhat Pham <nphamcs@gmail.com>
+Reviewed-by: Alexandre Ghiti <alex@ghiti.fr>
+Acked-by: Nhat Pham <nphamcs@gmail.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Alexandre Ghiti <alexghiti@meta.com>
+Cc: <stable@vger.kernel.org>
+
+ mm/zswap.c |   23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+---
+ mm/zswap.c | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/mm/zswap.c b/mm/zswap.c
+index 7e580cd9c812d..cbaf928f869af 100644
+--- a/mm/zswap.c
++++ b/mm/zswap.c
+@@ -1091,8 +1091,14 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
+ 		return -ENOENT;
+ 
+ 	mpol = get_task_policy(current);
+-	folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
+-					 NO_INTERLEAVE_INDEX);
++
++	/*
++	 * Avoid OOM kills, reclaim will fall back to other memcgs or using disk
++	 * swap if possible. Otherwise, an idle cgroup at its limit can be
++	 * randomly OOM killed from writeback.
++	 */
++	folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN,
++					 BIT(0), NULL, mpol, NO_INTERLEAVE_INDEX);
+ 	put_swap_device(si);
+ 
+ 	/*
+@@ -1118,7 +1124,7 @@ static int zswap_writeback_entry(struct swap_io_ctx *ctx,
+ 	 */
+ 	tree = swap_zswap_tree(swpentry);
+ 	if (entry != xa_load(tree, offset)) {
+-		ret = -ENOMEM;
++		ret = -ENOENT;
+ 		goto err;
+ 	}
+ 
+@@ -1230,9 +1236,9 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
+ 	 *
+ 	 *    Temporary failures, where the same entry should be tried
+ 	 *    again immediately, almost never happen for this shrinker.
+-	 *    We don't do any trylocking; -ENOMEM comes closest,
+-	 *    but that's extremely rare and doesn't happen spuriously
+-	 *    either. Don't bother distinguishing this case.
++	 *    We don't do any trylocking; -ENOMEM comes closest (e.g. when a
++	 *    memcg is at its limit), in which case retrying immediately is
++	 *    unlikely to help and the walk is stopped.
+ 	 */
+ 	list_move_tail(item, &l->list);
+ 
+@@ -1259,10 +1265,15 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
+ 		 * Encountering a page already in swap cache is a sign that we are shrinking
+ 		 * into the warmer region. We should terminate shrinking (if we're in the dynamic
+ 		 * shrinker context).
++		 *
++		 * Also stop hammering if the allocation is failing (e.g. hit
++		 * memcg limit).
+ 		 */
+ 		if (writeback_result == -EEXIST && ctl->encountered_page_in_swapcache) {
+ 			ret = LRU_STOP;
+ 			*ctl->encountered_page_in_swapcache = true;
++		} else if (writeback_result == -ENOMEM) {
++			ret = LRU_STOP;
+ 		}
+ 	} else {
+ 		zswap_written_back_pages++;
+-- 
+2.47.3
+
