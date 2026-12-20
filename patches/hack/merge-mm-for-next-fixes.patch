@@ -1,5 +1,5 @@
 From: SJ Park <sj@kernel.org>
-Date: Sun, 20 Dec 2026 09:44:25 -0800
+Date: Sun, 20 Dec 2026 11:49:44 -0800
 Subject: [PATCH] merge mm/for-next-fixes
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -2282,8 +2282,6 @@ Signed-off-by: SJ Park <sj@kernel.org>
  kernel/tsacct.c                               |   6 +-
  lib/Kconfig.debug                             |   2 +-
  lib/tests/seq_buf_kunit.c                     |  84 ++++-
- mm/damon/paddr.c                              |  52 ++-
- mm/damon/sysfs.c                              |   3 +
  mm/huge_memory.c                              |  12 +-
  mm/vmalloc.c                                  |   7 +-
  net/8021q/vlan_dev.c                          |  36 ++
@@ -2358,7 +2356,7 @@ Signed-off-by: SJ Park <sj@kernel.org>
  .../filesystems/overlayfs/idmapped_mounts.c   |  48 +++
  tools/testing/selftests/net/tap.c             |  29 ++
  tools/testing/selftests/net/tun.c             |  31 ++
- 349 files changed, 3709 insertions(+), 1565 deletions(-)
+ 347 files changed, 3670 insertions(+), 1549 deletions(-)
  create mode 100644 drivers/gpu/drm/nouveau/nvkm/subdev/bar/gh100.c
 
 diff --git a/.mailmap b/.mailmap
@@ -12861,158 +12859,6 @@ index fc53e9ef844cd..7f9cd58559228 100644
  	KUNIT_CASE(seq_buf_do_printk_test),
  	{}
  };
-diff --git a/mm/damon/paddr.c b/mm/damon/paddr.c
-index 2cfdc356b4157..1ef4ed1d86afb 100644
---- a/mm/damon/paddr.c
-+++ b/mm/damon/paddr.c
-@@ -245,7 +245,8 @@ static unsigned long damon_pa_pageout(struct damon_region *r,
- 		unsigned long addr_unit, struct damos *s,
- 		unsigned long *sz_filter_passed)
- {
--	phys_addr_t addr, applied;
-+	phys_addr_t addr, end, applied;
-+	unsigned long size;
- 	LIST_HEAD(folio_list);
- 	bool install_young_filter = true;
- 	struct damos_filter *filter;
-@@ -267,10 +268,12 @@ static unsigned long damon_pa_pageout(struct damon_region *r,
- 	}
- 
- 	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
--	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
-+	end = damon_pa_phys_addr(r->ar.end, addr_unit);
-+	while (addr < end) {
- 		folio = damon_get_folio(PHYS_PFN(addr));
- 		if (damon_pa_invalid_damos_folio(folio, s)) {
--			addr += PAGE_SIZE;
-+			size = PAGE_SIZE;
-+			addr = size < end - addr ? addr + size : end;
- 			continue;
- 		}
- 
-@@ -288,7 +291,9 @@ static unsigned long damon_pa_pageout(struct damon_region *r,
- 		else
- 			list_add(&folio->lru, &folio_list);
- put_folio:
--		addr = PFN_PHYS(folio_pfn(folio)) + folio_size(folio);
-+		addr = PFN_PHYS(folio_pfn(folio));
-+		size = folio_size(folio);
-+		addr = size < end - addr ? addr + size : end;
- 		folio_put(folio);
- 	}
- 	if (install_young_filter)
-@@ -304,14 +309,17 @@ static inline unsigned long damon_pa_de_activate(
- 		struct damos *s, bool activate,
- 		unsigned long *sz_filter_passed)
- {
--	phys_addr_t addr, applied = 0;
-+	phys_addr_t addr, end, applied = 0;
-+	unsigned long size;
- 	struct folio *folio = NULL;
- 
- 	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
--	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
-+	end = damon_pa_phys_addr(r->ar.end, addr_unit);
-+	while (addr < end) {
- 		folio = damon_get_folio(PHYS_PFN(addr));
- 		if (damon_pa_invalid_damos_folio(folio, s)) {
--			addr += PAGE_SIZE;
-+			size = PAGE_SIZE;
-+			addr = size < end - addr ? addr + size : end;
- 			continue;
- 		}
- 
-@@ -326,7 +334,9 @@ static inline unsigned long damon_pa_de_activate(
- 			folio_deactivate(folio);
- 		applied += folio_nr_pages(folio);
- put_folio:
--		addr = PFN_PHYS(folio_pfn(folio)) + folio_size(folio);
-+		addr = PFN_PHYS(folio_pfn(folio));
-+		size = folio_size(folio);
-+		addr = size < end - addr ? addr + size : end;
- 		folio_put(folio);
- 	}
- 	s->last_applied = folio;
-@@ -351,15 +361,18 @@ static unsigned long damon_pa_migrate(struct damon_region *r,
- 		unsigned long addr_unit, struct damos *s,
- 		unsigned long *sz_filter_passed)
- {
--	phys_addr_t addr, applied;
-+	phys_addr_t addr, end, applied;
-+	unsigned long size;
- 	LIST_HEAD(folio_list);
- 	struct folio *folio = NULL;
- 
- 	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
--	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
-+	end = damon_pa_phys_addr(r->ar.end, addr_unit);
-+	while (addr < end) {
- 		folio = damon_get_folio(PHYS_PFN(addr));
- 		if (damon_pa_invalid_damos_folio(folio, s)) {
--			addr += PAGE_SIZE;
-+			size = PAGE_SIZE;
-+			addr = size < end - addr ? addr + size : end;
- 			continue;
- 		}
- 
-@@ -374,7 +387,9 @@ static unsigned long damon_pa_migrate(struct damon_region *r,
- 				folio_is_file_lru(folio));
- 		list_add(&folio->lru, &folio_list);
- put_folio:
--		addr = PFN_PHYS(folio_pfn(folio)) + folio_size(folio);
-+		addr = PFN_PHYS(folio_pfn(folio));
-+		size = folio_size(folio);
-+		addr = size < end - addr ? addr + size : end;
- 		folio_put(folio);
- 	}
- 	applied = damon_migrate_pages(&folio_list, s->target_nid);
-@@ -387,23 +402,28 @@ static unsigned long damon_pa_stat(struct damon_region *r,
- 		unsigned long addr_unit, struct damos *s,
- 		unsigned long *sz_filter_passed)
- {
--	phys_addr_t addr;
-+	phys_addr_t addr, end;
-+	unsigned long size;
- 	struct folio *folio = NULL;
- 
- 	if (!damos_ops_has_filter(s))
- 		return 0;
- 
- 	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
--	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
-+	end = damon_pa_phys_addr(r->ar.end, addr_unit);
-+	while (addr < end) {
- 		folio = damon_get_folio(PHYS_PFN(addr));
- 		if (damon_pa_invalid_damos_folio(folio, s)) {
--			addr += PAGE_SIZE;
-+			size = PAGE_SIZE;
-+			addr = size < end - addr ? addr + size : end;
- 			continue;
- 		}
- 
- 		if (!damos_pa_filter_out(s, folio))
- 			*sz_filter_passed += folio_size(folio) / addr_unit;
--		addr = PFN_PHYS(folio_pfn(folio)) + folio_size(folio);
-+		addr = PFN_PHYS(folio_pfn(folio));
-+		size = folio_size(folio);
-+		addr = size < end - addr ? addr + size : end;
- 		folio_put(folio);
- 	}
- 	s->last_applied = folio;
-diff --git a/mm/damon/sysfs.c b/mm/damon/sysfs.c
-index 70a4b64fb8ea9..973213e4313a1 100644
---- a/mm/damon/sysfs.c
-+++ b/mm/damon/sysfs.c
-@@ -3031,6 +3031,9 @@ static int __init damon_sysfs_init(void)
- 	struct damon_sysfs_ui_dir *admin;
- 	int err;
- 
-+	if (!damon_initialized())
-+		return -ENOMEM;
-+
- 	damon_sysfs_root = kobject_create_and_add("damon", mm_kobj);
- 	if (!damon_sysfs_root)
- 		return -ENOMEM;
 diff --git a/mm/huge_memory.c b/mm/huge_memory.c
 index d065b26a94dfa..52a5f85820538 100644
 --- a/mm/huge_memory.c
