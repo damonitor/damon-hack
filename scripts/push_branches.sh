@@ -16,9 +16,6 @@ git push "$remote" damon-baseline --force
 git push "$remote" damon-hack --force
 git push "$remote" damon/next --force
 git push "$remote" linus/master:master
-git push "$remote" mm.akpm/mm-new:refs/heads/mm-new --force
-git push "$remote" mm.akpm/mm-unstable:refs/heads/mm-unstable --force
-git push "$remote" mm.akpm/mm-stable:refs/heads/mm-stable --force
 git push "$remote" damon-for-next --force
 git push "$remote" damon-for-next-fixes --force
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
@@ -32,9 +29,6 @@ git push "$remote" damon-baseline --force
 git push "$remote" damon-hack --force
 git push "$remote" damon/next --force
 git push "$remote" linus/master:master
-git push "$remote" mm.akpm/mm-new:refs/heds/mm-new --force
-git push "$remote" mm.akpm/mm-unstable:refs/heads/mm-unstable --force
-git push "$remote" mm.akpm/mm-stable:refs/heads/mm-stable --force
 git push "$remote" damon-for-next --force
 git push "$remote" damon-for-next-fixes --force
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
@@ -48,9 +42,6 @@ git push "$remote" damon-baseline:baseline --force
 git push "$remote" damon-hack:hack --force
 git push "$remote" damon/next:next --force
 git push "$remote" linus/master:master
-git push "$remote" mm.akpm/mm-new:refs/heads/mm-new --force
-git push "$remote" mm.akpm/mm-unstable:refs/heads/mm-unstable --force
-git push "$remote" mm.akpm/mm-stable:refs/heads/mm-stable --force
 git push "$remote" damon-for-next:refs/heads/for-next --force
 git push "$remote" damon-for-next-fixes:refs/heds/for-next-fixes --force
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
