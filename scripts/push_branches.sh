@@ -22,6 +22,7 @@ git push "$remote" mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
 remote="sj.gh"
 echo "$remote"
+echo
 git push "$remote" damon/next --force
 git push "$remote" linus/master:master
 git push "$remote" mm.akpm/mm-new:refs/heds/mm-new --force
@@ -34,6 +35,7 @@ git push "$remote" mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
 remote="damon.gh"
 echo "$remote"
+echo
 git push "$remote" damon/next:next --force
 git push "$remote" linus/master:master
 git push "$remote" mm.akpm/mm-new:refs/heads/mm-new --force
@@ -46,6 +48,7 @@ git push "$remote" mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 
 remote="damon"
 echo "$remote"
+echo
 
 git push "$remote" linus/master:refs/heads/master
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
