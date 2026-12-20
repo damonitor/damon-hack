@@ -1,0 +1,72 @@
+From: SJ Park <sj@kernel.org>
+Date: Sat, 19 Dec 2026 10:40:03 -0800
+Subject: [PATCH] mm/damon/vaddr: support REPORT_MADE type probe filters
+
+DAMON virtual address space operation set (vaddr) is not supporting
+REPORT_MADE type probe filters.  There is no reason to not support it.
+Add the support.
+
+Signed-off-by: SJ Park <sj@kernel.org>
+---
+ mm/damon/vaddr.c | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/mm/damon/vaddr.c b/mm/damon/vaddr.c
+index 170f77f74e846..426e10e2f148b 100644
+--- a/mm/damon/vaddr.c
++++ b/mm/damon/vaddr.c
+@@ -539,9 +539,11 @@ static bool damon_va_young_addr(struct folio *folio, pte_t *pte, pmd_t *pmd,
+ 
+ static bool damon_va_filter_match(struct damon_filter *filter,
+ 		struct folio *folio, pte_t *pte, pmd_t *pmd,
+-		struct mm_struct *mm, unsigned long addr)
++		struct mm_struct *mm, unsigned long addr,
++		struct damon_ctx *ctx)
+ {
+ 	bool matched = false;
++	struct damon_addr_range addr_range;
+ 
+ 	switch (filter->type) {
+ 	case DAMON_FILTER_TYPE_PGIDLE_UNSET:
+@@ -558,6 +560,13 @@ static bool damon_va_filter_match(struct damon_filter *filter,
+ 			matched = !damon_va_young_addr(folio, pte, pmd, mm,
+ 					addr);
+ 		break;
++	case DAMON_FILTER_TYPE_REPORT_MADE:
++		addr_range.start = addr;
++		addr_range.end = addr_range.start + 1;
++		matched = damon_report_exist(filter->report_type, &addr_range,
++				jiffies - usecs_to_jiffies(
++					ctx->attrs.sample_interval));
++		break;
+ 	default:
+ 		return damon_ops_filter_match(filter, folio);
+ 	}
+@@ -566,13 +575,13 @@ static bool damon_va_filter_match(struct damon_filter *filter,
+ 
+ static bool damon_va_filter_pass(struct folio *folio, struct damon_probe *p,
+ 		pte_t *pte, pmd_t *pmd, struct mm_struct *mm,
+-		unsigned long addr)
++		unsigned long addr, struct damon_ctx *ctx)
+ {
+ 	struct damon_filter *f;
+ 	bool pass = true;
+ 
+ 	damon_for_each_filter(f, p) {
+-		if (damon_va_filter_match(f, folio, pte, pmd, mm, addr)) {
++		if (damon_va_filter_match(f, folio, pte, pmd, mm, addr, ctx)) {
+ 			pass = f->allow;
+ 			break;
+ 		}
+@@ -595,7 +604,7 @@ static void damon_va_probe_folio(struct damon_ctx *ctx,
+ 
+ 	damon_for_each_probe(probe, ctx) {
+ 		if (damon_va_filter_pass(folio, probe, pte, pmd, mm,
+-					r->sampling_addr))
++					r->sampling_addr, ctx))
+ 			r->probe_hits[i]++;
+ 		i++;
+ 	}
+-- 
+2.47.3
+
