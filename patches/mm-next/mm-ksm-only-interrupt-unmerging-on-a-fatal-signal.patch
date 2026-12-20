@@ -1,0 +1,79 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Sat, 21 Nov 2026 16:02:29 +0000
+Subject: [PATCH] mm/ksm: only interrupt unmerging on a fatal signal
+
+Commit d952b79136a6 ("ksm: fix endless loop on oom") added a check for
+pending signals on KSM break, so that a lengthy unmerge could be
+interrupted, with the system call then restarted via -ERESTARTSYS.
+
+However, it assumes that the callers can always restart whatever system
+call started it in the first place (the commit message questions whether
+this was wise).
+
+Well, it turns out that it was not wise, as this baked in an implicit
+assumption about system call restartability, and it was and is not safe for
+mremap().
+
+mremap() holds an mmap write lock over the operation, which an -ERESTARTSYS
+drops, meaning that the restart is not in a consistent state.
+
+This was made considerably worse with commit d23cb648e365 ("mm/mremap:
+permit mremap() move of multiple VMAs"), which can result in data loss if
+you encounter this issue.
+
+Consider an mremap() specifying MREMAP_FIXED | MREMAP_DONTUNMAP of two
+KSM-mergeable VMAs, where a signal becomes pending part way through:
+
+    first pass                          restart
+    ==========                          =======
+    unmap tgt1 range
+    copy src1 to tgt1, move page tables
+    unmap tgt2 range
+    break_ksm(src2) = -ERESTARTSYS
+                                        unmap tgt1 range, which now
+                                          holds the data from src1
+                                        copy the now-empty src1 to tgt1
+
+This results in the user observing a successful mremap() but with src1's
+data missing.
+
+Without MREMAP_DONTUNMAP, remap_move() would find a gap at the start of the
+range on restart and fail with -EFAULT there instead.
+
+Fix the issue by only breaking out of an unmerge if a fatal signal is
+pending, returning -EINTR when we do. This makes KSM unmerging consistent
+with many other signal checks in mm.
+
+Target commit d23cb648e365 ("mm/mremap: permit mremap() move of multiple
+VMAs") for the fix as this made the issue significantly more impactful.
+
+Reported-by: Chris Mason <mason@kernel.org>
+Fixes: d23cb648e365 ("mm/mremap: permit mremap() move of multiple VMAs")
+Cc: stable@vger.kernel.org
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Reviewed-by: Suren Baghdasaryan <surenb@google.com>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Link: https://patch.msgid.link/20261121-some-more-ai-fixes-v1-3-236e925d9b64@kernel.org
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/ksm.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/ksm.c b/mm/ksm.c
+index 80d036baa88e7..444bb7bb62cfe 100644
+--- a/mm/ksm.c
++++ b/mm/ksm.c
+@@ -624,8 +624,8 @@ static int break_ksm_pmd_entry(pmd_t *pmdp, unsigned long addr, unsigned long en
+ 
+ 	if (ksm_test_exit(walk->mm))
+ 		return 0;
+-	if (signal_pending(current))
+-		return -ERESTARTSYS;
++	if (fatal_signal_pending(current))
++		return -EINTR;
+ 
+ 	start_ptep = pte_offset_map_lock(mm, pmdp, addr, &ptl);
+ 	if (!start_ptep)
+-- 
+2.47.3
+

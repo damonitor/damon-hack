@@ -1,0 +1,110 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Thu, 5 Nov 2026 12:49:38 +0100
+Subject: [PATCH] m68k/mm: simplify
+ pmd_none()/pmd_val()/pmd_present()/pmd_bad()
+
+pmd_t on m68k used to contain 16 words. Commit ef22d8abd876 ("m68k:
+mm: Restructure Motorola MMU page-table layout") reduced Motorola PMDs
+to one word; Sun3 and ColdFire use word-sized folded PMDs.
+
+Use direct member access in pmd_val() and replace the Sun3 and ColdFire
+pointer-taking predicate wrappers with inline functions taking values.
+
+This allows us to write something like:
+
+  if (pmd_none(pmdp_get(pmdp)))
+
+While at it remove unused pmd_present2() and commented-out pmd_bad()
+on sun3.
+
+Link: https://patch.msgid.link/dec26f4a-138a-4cd7-b000-4bda7c61af82@kernel.org
+Tested-by: Hui Zhu <zhuhui@kylinos.cn>
+Tested-by: Greg Ungerer <gerg@linux-m68k.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ arch/m68k/include/asm/mcf_pgtable.h  | 20 +++++++++++++++-----
+ arch/m68k/include/asm/page.h         |  2 +-
+ arch/m68k/include/asm/sun3_pgtable.h | 23 +++++++++++++++--------
+ 3 files changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/arch/m68k/include/asm/mcf_pgtable.h b/arch/m68k/include/asm/mcf_pgtable.h
+index f45a882238dbb..4efa8e3e1e98a 100644
+--- a/arch/m68k/include/asm/mcf_pgtable.h
++++ b/arch/m68k/include/asm/mcf_pgtable.h
+@@ -130,11 +130,21 @@ static inline void pte_clear(struct mm_struct *mm, unsigned long addr,
+ 
+ #define pte_page(pte)	virt_to_page(__pte_page(pte))
+ 
+-static inline int pmd_none2(pmd_t *pmd) { return !pmd_val(*pmd); }
+-#define pmd_none(pmd) pmd_none2(&(pmd))
+-static inline int pmd_bad2(pmd_t *pmd) { return 0; }
+-#define pmd_bad(pmd) pmd_bad2(&(pmd))
+-#define pmd_present(pmd) (!pmd_none2(&(pmd)))
++static inline int pmd_none(pmd_t pmd)
++{
++	return !pmd_val(pmd);
++}
++
++static inline int pmd_bad(pmd_t pmd)
++{
++	return 0;
++}
++
++static inline int pmd_present(pmd_t pmd)
++{
++	return !pmd_none(pmd);
++}
++
+ static inline void pmd_clear(pmd_t *pmdp) { pmd_val(*pmdp) = 0; }
+ 
+ 
+diff --git a/arch/m68k/include/asm/page.h b/arch/m68k/include/asm/page.h
+index d30f8b2f15927..09a2c020ec992 100644
+--- a/arch/m68k/include/asm/page.h
++++ b/arch/m68k/include/asm/page.h
+@@ -17,7 +17,7 @@
+  */
+ #if !defined(CONFIG_MMU) || CONFIG_PGTABLE_LEVELS == 3
+ typedef struct { unsigned long pmd; } pmd_t;
+-#define pmd_val(x)	((&x)->pmd)
++#define pmd_val(x)	((x).pmd)
+ #define __pmd(x)	((pmd_t) { (x) } )
+ #endif
+ 
+diff --git a/arch/m68k/include/asm/sun3_pgtable.h b/arch/m68k/include/asm/sun3_pgtable.h
+index 704442a391fd7..5867d24032655 100644
+--- a/arch/m68k/include/asm/sun3_pgtable.h
++++ b/arch/m68k/include/asm/sun3_pgtable.h
+@@ -109,14 +109,21 @@ static inline void pte_clear (struct mm_struct *mm, unsigned long addr, pte_t *p
+ #define pmd_page(pmd)		virt_to_page((void *)pmd_page_vaddr(pmd))
+ 
+ 
+-static inline int pmd_none2 (pmd_t *pmd) { return !pmd_val (*pmd); }
+-#define pmd_none(pmd) pmd_none2(&(pmd))
+-//static inline int pmd_bad (pmd_t pmd) { return (pmd_val (pmd) & SUN3_PMD_MASK) != SUN3_PMD_MAGIC; }
+-static inline int pmd_bad2 (pmd_t *pmd) { return 0; }
+-#define pmd_bad(pmd) pmd_bad2(&(pmd))
+-static inline int pmd_present2 (pmd_t *pmd) { return pmd_val (*pmd) & SUN3_PMD_VALID; }
+-/* #define pmd_present(pmd) pmd_present2(&(pmd)) */
+-#define pmd_present(pmd) (!pmd_none2(&(pmd)))
++static inline int pmd_none(pmd_t pmd)
++{
++	return !pmd_val(pmd);
++}
++
++static inline int pmd_bad(pmd_t pmd)
++{
++	return 0;
++}
++
++static inline int pmd_present(pmd_t pmd)
++{
++	return !pmd_none(pmd);
++}
++
+ static inline void pmd_clear (pmd_t *pmdp) { pmd_val (*pmdp) = 0; }
+ 
+ /*
+-- 
+2.47.3
+

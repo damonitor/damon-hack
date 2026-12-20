@@ -1,0 +1,77 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Wed, 9 Dec 2026 21:20:08 +0100
+Subject: [PATCH] mm: use release semantics in set_page_refcounted()
+
+When we hand out a refcounted page from the page allocator, we can get
+speculative references as soon as we set the refcount to 1
+("unfrozen").
+
+Users like GUP-fast expect the page to be fully initialized at that
+point. For example, they assume that a compound page is fully
+set up (especially _pincount initialized and can be modified).
+
+However, set_page_refcounted() uses a plain atomic_set(). Consequently,
+on weakly-ordered architectures, we can get a speculative reference on
+a page before initialization finished; for example, GUP-fast can then
+corrupt the _pincount, or leak references on large folios.
+
+Let's fix it by using page_ref_unfreeze(), which uses atomic_set_release(),
+just like we do when unfreezing frozen folios.
+
+We'll now trigger the page_ref_unfreeze tracepoint instead of the
+page_ref_set tracepoint.
+
+The release is free on x86 and costs a store-release instead of a plain
+store on arm64. Even when setting the refcount of many pages, for example,
+in alloc_contig_range(), this should not be relevant. If it ever is, we
+can optimize in set_pages_refcounted().
+
+This has low urgency, as the race window is tiny. CC stable, as hitting
+it is rather unpleasant.
+
+Before commit ee66e9c34fd3a ("mm/page_alloc: move set_page_refcounted()
+to callers of prep_new_page()"), the page allocator set the refcount even
+before prep_compound_page(), so kernels without that commit require a
+different fix.
+
+Fixes: 47e29d32afba ("mm/gup: page->hpage_pinned_refcount: exact pin counts for huge pages")
+Cc: stable@vger.kernel.org # v6.14+
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Reviewed-by: Pedro Falcato <pfalcato@suse.de>
+Link: https://patch.msgid.link/20261209-set_page_refcounted-v1-1-9608eebc4f7d@kernel.org
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+---
+ mm/internal.h | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/mm/internal.h b/mm/internal.h
+index 85cf7becf8588..9c1ddea00d4d6 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -690,13 +690,16 @@ static inline bool folio_evictable(struct folio *folio)
+ 
+ /*
+  * Turn a non-refcounted page (->_refcount == 0) into refcounted with
+- * a count of one.
++ * a count of one. Fully initialize the page before this call.
+  */
+ static inline void set_page_refcounted(struct page *page)
+ {
+ 	VM_BUG_ON_PAGE(PageTail(page), page);
+-	VM_BUG_ON_PAGE(page_ref_count(page), page);
+-	set_page_count(page, 1);
++	/*
++	 * Speculative references (e.g., GUP-fast) must observe a fully
++	 * initialized page once they observe the refcount.
++	 */
++	page_ref_unfreeze(page, 1);
+ }
+ 
+ static inline void set_pages_refcounted(struct page *page, unsigned long nr_pages)
+-- 
+2.47.3
+

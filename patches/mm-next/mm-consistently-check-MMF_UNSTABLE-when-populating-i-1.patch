@@ -1,0 +1,344 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Fri, 4 Dec 2026 13:50:09 +0100
+Subject: [PATCH] mm: consistently check MMF_UNSTABLE when populating in CoW
+ mappings
+
+The OOM reaper and process_mrelease() zap private mappings of a target
+MM, including CoW'ed anonymous folios. Re-populating these page table
+entries is bad: it will look like a memory corruption to anybody still
+accessing the MM. For example, a read fault could map a pagecache folio
+where the process previously mapped a CoW'ed anon folio.
+
+We must consistently disallow populating page table entries in CoW
+mappings if MMF_UNSTABLE is set, and we must check under the page table
+lock.
+
+We are still missing checks when populating empty page table entries
+in CoW mappings in:
+- filemap_map_pages() (fault-around)
+- do_set_pmd() (fault-around, MADV_COLLAPSE)
+- the vmf_insert_*() helpers (fs DAX, drivers)
+- UFFDIO_COPY, UFFDIO_ZEROPAGE, UFFDIO_CONTINUE and UFFDIO_MOVE
+
+Let's fix it by adding these checks. To avoid duplicating code, add
+vma_may_populate_pgtable() and document it properly. Also extend the
+documentation of check_stable_address_space().
+
+Also fix the check in finish_fault(), which must really happen under the
+page table lock to handle races with the OOM reaping correctly.
+
+After reaping, populating page table entries in CoW mappings now
+consistently fails (e.g., with SIGBUS or -EFAULT).
+
+At some point we should probably consistently just use
+vma_may_populate_pgtable() when populating; also, we can think about
+checking for the existence of an anon_vma instead of checking for CoW
+mappings. We should also make __oom_reap_task_mm() check for
+vma_is_cow_mapping() instead.
+
+This has low urgency, as the target MM is about to go away anyway. No
+need to CC stable.
+
+Fixes: aac453635549 ("mm, oom: introduce oom reaper")
+Reported-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Link: https://patch.msgid.link/20261204-fixes_core_3-v2-18-9aad65727632@kernel.org
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ include/linux/oom.h | 48 +++++++++++++++++++++++++++++++++++----------
+ mm/filemap.c        |  9 +++++++++
+ mm/huge_memory.c    | 14 +++++++++++++
+ mm/memory.c         | 30 ++++++++++++++++++----------
+ mm/userfaultfd.c    | 22 +++++++++++++++++++++
+ 5 files changed, 103 insertions(+), 20 deletions(-)
+
+diff --git a/include/linux/oom.h b/include/linux/oom.h
+index 00da05d227e66..a3c16565160a5 100644
+--- a/include/linux/oom.h
++++ b/include/linux/oom.h
+@@ -76,18 +76,28 @@ static inline bool tsk_is_oom_victim(struct task_struct * tsk)
+ 	return tsk->signal->oom_mm;
+ }
+ 
+-/*
+- * Checks whether a page fault on the given mm is still reliable.
+- * This is no longer true if the oom reaper started to reap the
+- * address space which is reflected by MMF_UNSTABLE flag set in
+- * the mm. At that moment any !shared mapping would lose the content
+- * and could cause a memory corruption (zero pages instead of the
+- * original content).
++/**
++ * check_stable_address_space - check whether the address space of an mm is
++ *				still stable
++ * @mm: the mm to check
++ *
++ * Checks whether a page fault on the given mm is still reliable. This is no
++ * longer true once the OOM reaper or process_mrelease() started reaping the
++ * address space, which is reflected by MMF_UNSTABLE being set in the mm. At
++ * that moment, any CoW mapping might have lost content, and populating an
++ * empty page table entry could cause memory corruption (for example, zero
++ * pages instead of the original content).
++ *
++ * Before populating an empty page table entry, use
++ * vma_may_populate_pgtable(), which performs this check only for CoW
++ * mappings. Call this function directly only where the mapping is guaranteed
++ * to be a CoW mapping, such as a private anonymous mapping, or where the
++ * check does not relate to a specific mapping.
+  *
+- * User should call this before establishing a page table entry for
+- * a !shared mapping and under the proper page table lock.
++ * When populating a page table entry, call this under the page table lock,
++ * after checking that the entry is empty and before populating it.
+  *
+- * Return 0 when the PF is safe VM_FAULT_SIGBUS otherwise.
++ * Return: 0 if the address space is stable, VM_FAULT_SIGBUS otherwise.
+  */
+ static inline vm_fault_t check_stable_address_space(struct mm_struct *mm)
+ {
+@@ -96,6 +106,24 @@ static inline vm_fault_t check_stable_address_space(struct mm_struct *mm)
+ 	return 0;
+ }
+ 
++/**
++ * vma_may_populate_pgtable - check whether empty page table entries may be
++ *			      populated
++ * @vma: the VMA to check
++ *
++ * Like check_stable_address_space(), but only performs the check for CoW
++ * mappings, as only these may have lost CoW'ed anonymous folios.
++ *
++ * Return: true if the empty page table entries may be populated, false
++ * otherwise.
++ */
++static inline bool vma_may_populate_pgtable(struct vm_area_struct *vma)
++{
++	if (!vma_is_cow_mapping(vma))
++		return true;
++	return !check_stable_address_space(vma->vm_mm);
++}
++
+ long oom_badness(struct task_struct *p,
+ 		unsigned long totalpages);
+ 
+diff --git a/mm/filemap.c b/mm/filemap.c
+index c007faff743f0..586df413c1cc8 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -49,6 +49,7 @@
+ #include <linux/sched/mm.h>
+ #include <linux/sysctl.h>
+ #include <linux/pgalloc.h>
++#include <linux/oom.h>
+ 
+ #include <asm/tlbflush.h>
+ #include "internal.h"
+@@ -3971,6 +3972,14 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 		goto out;
+ 	}
+ 
++	if (unlikely(!vma_may_populate_pgtable(vma))) {
++		ret = VM_FAULT_SIGBUS;
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		folio_unlock(folio);
++		folio_put(folio);
++		goto out;
++	}
++
+ 	folio_type = mm_counter_file(folio);
+ 	do {
+ 		unsigned long end;
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index fc4c94aaa16f8..2c331c382b3c2 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -1661,6 +1661,11 @@ static vm_fault_t insert_pmd(struct vm_area_struct *vma, unsigned long addr,
+ 		goto out_unlock;
+ 	}
+ 
++	if (!vma_may_populate_pgtable(vma)) {
++		ret = VM_FAULT_SIGBUS;
++		goto out_unlock;
++	}
++
+ 	if (fop.is_folio) {
+ 		entry = folio_mk_pmd(fop.folio, vma->vm_page_prot);
+ 
+@@ -1795,6 +1800,11 @@ static vm_fault_t insert_pud(struct vm_area_struct *vma, unsigned long addr,
+ 		goto out_unlock;
+ 	}
+ 
++	if (!vma_may_populate_pgtable(vma)) {
++		ret = VM_FAULT_SIGBUS;
++		goto out_unlock;
++	}
++
+ 	if (fop.is_folio) {
+ 		entry = folio_mk_pud(fop.folio, vma->vm_page_prot);
+ 
+@@ -2979,6 +2989,10 @@ int move_pages_huge_pmd(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd, pm
+ 		err = -EAGAIN;
+ 		goto unlock_ptls;
+ 	}
++	if (!vma_may_populate_pgtable(dst_vma)) {
++		err = -EFAULT;
++		goto unlock_ptls;
++	}
+ 	if (src_folio) {
+ 		if (folio_maybe_dma_pinned(src_folio) ||
+ 		    !PageAnonExclusive(&src_folio->page)) {
+diff --git a/mm/memory.c b/mm/memory.c
+index bb22fe74b0444..d8d23dca38e46 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -2528,6 +2528,9 @@ static int insert_page_into_pte_locked(struct vm_area_struct *vma, pte_t *pte,
+ 		return 0;
+ 	}
+ 
++	if (!vma_may_populate_pgtable(vma))
++		return -EFAULT;
++
+ 	/* Ok, finally just insert the thing.. */
+ 	pteval = mk_pte(page, prot);
+ 	if (unlikely(is_zero_folio(folio))) {
+@@ -2923,6 +2926,7 @@ static vm_fault_t insert_pfn(struct vm_area_struct *vma, unsigned long addr,
+ 			unsigned long pfn, pgprot_t prot)
+ {
+ 	struct mm_struct *mm = vma->vm_mm;
++	vm_fault_t ret = VM_FAULT_NOPAGE;
+ 	pte_t *pte, entry;
+ 	spinlock_t *ptl;
+ 	int err;
+@@ -2937,6 +2941,11 @@ static vm_fault_t insert_pfn(struct vm_area_struct *vma, unsigned long addr,
+ 	if (!pte_none(entry))
+ 		goto out_unlock;
+ 
++	if (!vma_may_populate_pgtable(vma)) {
++		ret = VM_FAULT_SIGBUS;
++		goto out_unlock;
++	}
++
+ 	/* Ok, finally just insert the thing.. */
+ 	entry = pte_mkspecial(pfn_pte(pfn, prot));
+ 
+@@ -2945,7 +2954,7 @@ static vm_fault_t insert_pfn(struct vm_area_struct *vma, unsigned long addr,
+ 
+ out_unlock:
+ 	pte_unmap_unlock(pte, ptl);
+-	return VM_FAULT_NOPAGE;
++	return ret;
+ }
+ 
+ /**
+@@ -5834,6 +5843,11 @@ vm_fault_t do_set_pmd(struct vm_fault *vmf, struct folio *folio, struct page *pa
+ 	if (unlikely(!pmd_none(*vmf->pmd)))
+ 		goto out;
+ 
++	if (!vma_may_populate_pgtable(vma)) {
++		ret = VM_FAULT_SIGBUS;
++		goto out;
++	}
++
+ 	flush_icache_pages(vma, page, HPAGE_PMD_NR);
+ 
+ 	entry = folio_mk_pmd(folio, vma->vm_page_prot);
+@@ -5964,15 +5978,6 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 		page = vmf->page;
+ 
+ 	folio = page_folio(page);
+-	/*
+-	 * check even for read faults because we might have lost our CoWed
+-	 * page
+-	 */
+-	if (!(vma->vm_flags & VM_SHARED)) {
+-		ret = check_stable_address_space(vma->vm_mm);
+-		if (ret)
+-			return ret;
+-	}
+ 
+ 	/* A poisoned page must take its own fault */
+ 	if (folio_contain_hwpoisoned_page(folio))
+@@ -6056,6 +6061,11 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 		goto fallback;
+ 	}
+ 
++	if (!vma_may_populate_pgtable(vma)) {
++		ret = VM_FAULT_SIGBUS;
++		goto unlock;
++	}
++
+ 	if (!is_cow && unlikely(folio_ref_count_over_limit(folio))) {
+ 		ret = VM_FAULT_SIGBUS;
+ 		goto unlock;
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 15ad69ec2fc01..0450907310901 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -32,6 +32,7 @@
+ #include <linux/uio.h>
+ #include <linux/file.h>
+ #include <linux/cleanup.h>
++#include <linux/oom.h>
+ #include <asm/tlbflush.h>
+ #include <asm/tlb.h>
+ #include "internal.h"
+@@ -372,6 +373,11 @@ static int mfill_atomic_install_pte(pmd_t *dst_pmd,
+ 	if (!pte_none(dst_ptep) && !pte_is_uffd_marker(dst_ptep))
+ 		goto out_unlock;
+ 
++	if (!vma_may_populate_pgtable(dst_vma)) {
++		ret = -EFAULT;
++		goto out_unlock;
++	}
++
+ 	if (page_in_cache) {
+ 		if (unlikely(folio_ref_count_over_limit(folio))) {
+ 			ret = -ENOMEM;
+@@ -653,6 +659,10 @@ static int mfill_atomic_pte_zeropage(struct mfill_state *state)
+ 	ret = -EEXIST;
+ 	if (!pte_none(ptep_get(dst_pte)))
+ 		goto out_unlock;
++	if (!vma_may_populate_pgtable(dst_vma)) {
++		ret = -EFAULT;
++		goto out_unlock;
++	}
+ 	set_pte_at(dst_vma->vm_mm, dst_addr, dst_pte, _dst_pte);
+ 	/* No need to invalidate - it was non-present before */
+ 	update_mmu_cache(dst_vma, dst_addr, dst_pte);
+@@ -1285,6 +1295,10 @@ static long move_present_ptes(struct mm_struct *mm,
+ 		err = -EAGAIN;
+ 		goto out;
+ 	}
++	if (!vma_may_populate_pgtable(dst_vma)) {
++		err = -EFAULT;
++		goto out;
++	}
+ 	if (folio_test_large(src_folio) ||
+ 	    folio_maybe_dma_pinned(src_folio) ||
+ 	    !PageAnonExclusive(&src_folio->page)) {
+@@ -1374,6 +1388,10 @@ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
+ 		double_pt_unlock(dst_ptl, src_ptl);
+ 		return -EAGAIN;
+ 	}
++	if (!vma_may_populate_pgtable(dst_vma)) {
++		double_pt_unlock(dst_ptl, src_ptl);
++		return -EFAULT;
++	}
+ 
+ 	/*
+ 	 * The src_folio resides in the swapcache, requiring an update to its
+@@ -1429,6 +1447,10 @@ static int move_zeropage_pte(struct mm_struct *mm,
+ 		double_pt_unlock(dst_ptl, src_ptl);
+ 		return -EAGAIN;
+ 	}
++	if (!vma_may_populate_pgtable(dst_vma)) {
++		double_pt_unlock(dst_ptl, src_ptl);
++		return -EFAULT;
++	}
+ 
+ 	zero_pte = pte_mkspecial(pfn_pte(zero_pfn(dst_addr),
+ 					 dst_vma->vm_page_prot));
+-- 
+2.47.3
+

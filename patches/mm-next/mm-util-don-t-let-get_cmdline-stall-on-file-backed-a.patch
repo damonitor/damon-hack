@@ -1,0 +1,82 @@
+From: Chris Down <chris@chrisdown.name>
+Date: Thu, 3 Dec 2026 18:18:04 -0800
+Subject: [PATCH] mm/util: don't let get_cmdline() stall on file-backed
+ arguments
+
+get_cmdline() reads a task's arguments with access_process_vm(), and
+in the setproctitle() case reads on into its environment. Since
+commit 7f7ccc2ccc2e ("proc: do not access cmdline nor environ from
+file-backed areas"), /proc/pid/cmdline and /proc/pid/environ pass
+FOLL_ANON so that they only read anonymous memory, but get_cmdline()
+was left alone and still faults in whatever is mapped there.
+
+The task decides what is mapped at arg_start. It can mmap() a file
+over its arguments, or move arg_start with prctl(PR_SET_MM_MAP), which
+needs no capability. If that file is on a FUSE filesystem whose server
+the user runs, the read blocks for as long as the server holds back
+the reply.
+
+That matters when the reader is somebody else. Yama reads the target's
+command line when it reports a denied ptrace attach, and the msm and
+etnaviv drivers read the command line of the task whose job hung the
+GPU from their hang recovery path, msm with gpu->lock held. So the
+task that hung the GPU can also hold up the recovery.
+
+For example, take a FUSE server that waits three seconds before it
+answers a read, and an unprivileged task that maps a file from it and
+points arg_start there. When another of the user's tasks tries to
+attach to it and Yama denies the attach, ptrace() takes the full three
+seconds to fail:
+
+    PTRACE_ATTACH returned -1 (Operation not permitted) after 3.002s
+    ptrace attach of "FUSEARGS x"[109] was attempted by "/tmp/cmdtest file /tmp/fm/f"[110]
+
+Let's pass FOLL_ANON here too, so that get_cmdline() reads the same
+memory as /proc/pid/cmdline. A task whose arguments are not in
+anonymous memory gets an empty command line (audit logs
+proctitle=(null)), as /proc already shows it. The task decides what
+its arguments say anyway, so this doesn't let it hide anything from
+audit. With this applied, the attach above fails straight away.
+
+Since commit 775abaa42585 ("mm: do not call vm_ops->access with
+FOLL_ANON"), this also keeps get_cmdline() away from device mappings
+with a vm_ops->access handler.
+
+Fixes: a90902531a06 ("mm: Create utility function for accessing a tasks commandline value")
+Cc: stable@vger.kernel.org
+Signed-off-by: Chris Down <chris@chrisdown.name>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Chris Mason <mason@kernel.org>
+    [ david: simplify description, drop comment ]
+Link: https://patch.msgid.link/13002a6c2eb14ec996c921acb97dcb8ef28d7cdc.1796349991.git.chris@chrisdown.name
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/util.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/mm/util.c b/mm/util.c
+index 338f259b00351..c250aa088046d 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -1048,7 +1048,8 @@ int get_cmdline(struct task_struct *task, char *buffer, int buflen)
+ 	if (len > buflen)
+ 		len = buflen;
+ 
+-	res = access_process_vm(task, arg_start, buffer, len, FOLL_FORCE);
++	res = access_process_vm(task, arg_start, buffer, len,
++				FOLL_FORCE | FOLL_ANON);
+ 
+ 	/*
+ 	 * If the nul at the end of args has been overwritten, then
+@@ -1064,7 +1065,7 @@ int get_cmdline(struct task_struct *task, char *buffer, int buflen)
+ 				len = buflen - res;
+ 			res += access_process_vm(task, env_start,
+ 						 buffer+res, len,
+-						 FOLL_FORCE);
++						 FOLL_FORCE | FOLL_ANON);
+ 			res = strnlen(buffer, res);
+ 		}
+ 	}
+-- 
+2.47.3
+

@@ -1,0 +1,59 @@
+From: Chris Mason <mason@kernel.org>
+Date: Fri, 11 Dec 2026 18:42:02 +0100
+Subject: [PATCH] mm/page_alloc: uncharge non-compound pages before put
+
+__free_pages() leaks the memcg charge for all but the first page of a
+non-compound high-order page if it doesn't drop the last reference.
+
+A __GFP_ACCOUNT allocation charges 1 << order pages but sets memcg_data on
+the first page only. If a speculative reference makes put_page_testzero()
+fail, ___free_pages() frees the remaining pages without uncharging them,
+and the last put uncharges the first page as an order-0 page:
+
+    __free_pages(page, order)          speculative reference
+    =========================          =====================
+                                       folio_try_get()
+    ___free_pages()
+      put_page_testzero()  /* false */
+      __free_frozen_pages(page + (1 << order), order)
+        __free_pages_prepare()
+          PageMemcgKmem()  /* false */
+                                       folio_put()
+                                         __folio_put()
+                                           mem_cgroup_uncharge()
+                                             uncharge_folio()
+                                               nr_pages = 1
+                                               memcg_data = 0
+
+The fix used here is to uncharge the whole allocation in ___free_pages()
+before dropping the reference.
+
+Fixes: e320d3012d25 ("mm/page_alloc.c: fix freeing non-compound pages")
+Cc: stable@vger.kernel.org
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Harry Yoo (Meta) <harry@kernel.org>
+Link: https://patch.msgid.link/20261211-pgalloc-ai-hotfixes-pt2-v1-1-37c5a6be380c@kernel.org
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+---
+ mm/page_alloc.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 2fef4092c913c..01d3b0eb76b9b 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -5599,6 +5599,10 @@ static void ___free_pages(struct page *page, unsigned int order,
+ 	/* get alloc tag in case the page is released by others */
+ 	struct alloc_tag *tag = pgalloc_tag_get(page);
+ 
++	/* uncharge before we drop reference, put_page() assumes order 0 */
++	if (order && !head && memcg_kmem_online() && PageMemcgKmem(page))
++		__memcg_kmem_uncharge_page(page, order);
++
+ 	if (put_page_testzero(page))
+ 		__free_frozen_pages(page, order, fpi_flags);
+ 	else if (!head) {
+-- 
+2.47.3
+

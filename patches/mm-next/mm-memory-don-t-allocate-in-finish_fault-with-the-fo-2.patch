@@ -1,0 +1,67 @@
+From: "Jose A. Perez de Azpillaga" <azpijr@gmail.com>
+Date: Tue, 1 Dec 2026 12:53:21 +0100
+Subject: [PATCH] mm/memory: don't allocate in finish_fault() with the folio
+ locked
+
+__do_fault() tries to avoid page table allocation in finish_fault() by
+pre-allocating one if the PMD is empty.
+
+However, it is no longer safe to assume that a page table found here
+(thus avoiding pre-allocation) remains in place, since
+retract_page_tables() no longer takes the mmap and VMA locks. If the
+table is retracted, finish_fault() allocates one with the folio locked,
+which can deadlock in reclaim.
+
+If the folio can't be mapped with a PMD, return VM_FAULT_NOPAGE instead,
+as we already do when pte_offset_map_lock() fails. The retry
+preallocates the page table, so it only loops if the table is retracted
+again every time.
+
+Fixes: 1d65b771bc08 ("mm/khugepaged: retract_page_tables() without mmap or vma lock")
+Cc: stable@vger.kernel.org
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Reviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Link: https://patch.msgid.link/20261201115332.88194-4-azpijr@gmail.com
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/memory.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/mm/memory.c b/mm/memory.c
+index 88760f1060a81..c5ae4e865dd69 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5699,6 +5699,8 @@ static vm_fault_t __do_fault(struct vm_fault *vmf)
+ 	 *				folio_set_writeback(B)
+ 	 *				folio_unlock(B)
+ 	 *				# flush A, B to clear the writeback
++	 *
++	 * Best-effort: the page table can be retracted after this check.
+ 	 */
+ 	if (pmd_none(*vmf->pmd) && !vmf->prealloc_pte) {
+ 		vmf->prealloc_pte = pte_alloc_one(vma->vm_mm);
+@@ -5989,10 +5991,14 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 				return ret;
+ 		}
+ 
+-		if (vmf->prealloc_pte)
+-			pmd_install(vma->vm_mm, vmf->pmd, &vmf->prealloc_pte);
+-		else if (unlikely(pte_alloc(vma->vm_mm, vmf->pmd)))
+-			return VM_FAULT_OOM;
++		/*
++		 * Page table retraction can happen after we decided there was
++		 * no need to prealloc and the folio is locked, so to avoid
++		 * deadlock against concurrent reclaim, just retry the fault.
++		 */
++		if (!vmf->prealloc_pte)
++			return VM_FAULT_NOPAGE;
++		pmd_install(vma->vm_mm, vmf->pmd, &vmf->prealloc_pte);
+ 	}
+ 
+ 	nr_pages = folio_nr_pages(folio);
+-- 
+2.47.3
+

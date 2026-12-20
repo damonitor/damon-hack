@@ -1,0 +1,84 @@
+From: Song Hu <husong@kylinos.cn>
+Date: Wed, 4 Nov 2026 12:43:12 +0800
+Subject: [PATCH] mm/migrate: don't move memcg NR_FILE_PAGES for swapcache
+
+NR_FILE_PAGES is accounted on both the node and memcg planes for page
+cache folios.  Swapcache folios are the exception: they keep
+NR_FILE_PAGES only on the node plane, while their memcg accounting is
+tracked as NR_SWAPCACHE.
+
+The cross-zone path in __folio_migrate_mapping() currently migrates
+NR_FILE_PAGES through mod_lruvec_state(), which updates both planes.
+This is correct for normal page cache, but wrong for swapcache folios
+because there is no memcg NR_FILE_PAGES state to move.  As a result,
+migration incorrectly increments the destination memcg counter and
+decrements the source one, leaving the per-memcg accounting incorrect
+until the memcg is destroyed.
+
+Reproducer, on a 2-node QEMU guest with cgroup v2:
+
+  1. create a cgroup with memory.max = 50M and swap enabled;
+  2. memset 128M of anonymous memory in it, so reclaim swaps most of
+     it out;
+  3. fork to raise the swap entry refcount, then fault the memory
+     back in, so the resident folios are swapcache ones;
+  4. migrate_pages(pid, node0 -> node1).
+
+"file" row of memory.numa_stat (bytes) after step 4:
+
+                    without this patch      with this patch
+                      N0          N1          N0          N1
+                     0 (*)  51691520         0           0
+
+  (*) the source counter has gone negative; negative values read as 0.
+
+Fix it by updating the node accounting directly for swapcache folios
+while leaving the nonexistent memcg NR_FILE_PAGES state untouched.
+Non-swapcache folios continue to use mod_lruvec_state(), preserving
+the existing behaviour.  This mirrors the existing swapcache handling
+for NR_SHMEM in the same block.  It accompanies
+commit 4eef27af2932 ("mm/migrate: move NR_FILE_THPS on cross-node
+migration") and commit c5eef2e03618 ("mm/migrate: move
+NR_KERNEL_FILE_PAGES on cross-node migration").
+
+Fixes: 0d1c20722ab3 ("mm: memcontrol: switch to native NR_FILE_PAGES and NR_SHMEM counters")
+Cc: stable@vger.kernel.org
+Signed-off-by: Song Hu <husong@kylinos.cn>
+Reviewed-by: Joshua Hahn <joshua.hahnjy@gmail.com>
+Link: https://patch.msgid.link/20261104044313.2099309-1-husong@kylinos.cn
+Acked-by: Zi Yan <ziy@nvidia.com>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/migrate.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 2ef115a224032..c42098a83bc5f 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -701,8 +701,20 @@ static int __folio_migrate_mapping(struct address_space *mapping,
+ 		old_lruvec = mem_cgroup_lruvec(memcg, oldzone->zone_pgdat);
+ 		new_lruvec = mem_cgroup_lruvec(memcg, newzone->zone_pgdat);
+ 
+-		mod_lruvec_state(old_lruvec, NR_FILE_PAGES, -nr);
+-		mod_lruvec_state(new_lruvec, NR_FILE_PAGES, nr);
++		/*
++		 * Swapcache folios carry NR_FILE_PAGES on the node plane
++		 * only (their memcg footprint is NR_SWAPCACHE, see
++		 * swap_state.c), so move only the node plane for them.
++		 */
++		if (folio_test_swapcache(folio)) {
++			mod_node_page_state(oldzone->zone_pgdat, NR_FILE_PAGES,
++					    -nr);
++			mod_node_page_state(newzone->zone_pgdat, NR_FILE_PAGES,
++					    nr);
++		} else {
++			mod_lruvec_state(old_lruvec, NR_FILE_PAGES, -nr);
++			mod_lruvec_state(new_lruvec, NR_FILE_PAGES, nr);
++		}
+ 		if (folio_test_swapbacked(folio) && !folio_test_swapcache(folio)) {
+ 			mod_lruvec_state(old_lruvec, NR_SHMEM, -nr);
+ 			mod_lruvec_state(new_lruvec, NR_SHMEM, nr);
+-- 
+2.47.3
+

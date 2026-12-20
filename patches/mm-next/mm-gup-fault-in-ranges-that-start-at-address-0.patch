@@ -1,0 +1,139 @@
+From: Hengyu Liang <hengyul@cs.unc.edu>
+Date: Mon, 7 Dec 2026 12:15:26 -0500
+Subject: [PATCH] mm/gup: fault in ranges that start at address 0
+
+Commit a7797e74bd39 ("mm/gup: clean up codes in fault_in_xxx()
+functions") made the loops of fault_in_readable(), fault_in_writeable()
+and fault_in_safe_writeable() stop when the current address is 0, to
+detect an overflow.
+
+However, the loops then do not run at all for a range that starts at
+address 0, and the functions report that nothing was faulted in. As of
+now, a write() from a buffer at address 0 fails with EFAULT when the
+page is mapped but not present yet. Mapping address 0 is uncommon today,
+and usually only root can do it, because of vm.mmap_min_addr.
+
+The issue can be reproduced with this program, run as root:
+
+    #include <fcntl.h>
+    #include <stdio.h>
+    #include <sys/mman.h>
+    #include <unistd.h>
+
+    int main(void)
+    {
+            int fd = open("file", O_WRONLY | O_CREAT, 0644);
+
+            mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            printf("%zd\n", write(fd, NULL, 7));
+            return 0;
+    }
+
+Before commit a7797e74bd39 ("mm/gup: clean up codes in fault_in_xxx()
+functions"), the result is:
+
+    7
+
+After that commit, the result is:
+
+    -1
+
+With this patch, the result is the same as before that commit.
+
+This patch computes the page-aligned end of the range first, 0 if the
+range reaches the top of the address space, and runs the loops until the
+current address reaches it, like before that commit.
+
+Fixes: a7797e74bd39 ("mm/gup: clean up codes in fault_in_xxx() functions")
+Signed-off-by: Hengyu Liang <hengyul@cs.unc.edu>
+Link: https://patch.msgid.link/20261207171526.1621748-1-hengyul@cs.unc.edu
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/gup.c | 36 ++++++++++++++++++++++++------------
+ 1 file changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/mm/gup.c b/mm/gup.c
+index 9f97aaa63dffc..323a2785be814 100644
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -2068,16 +2068,20 @@ static long __get_user_pages_locked(struct mm_struct *mm, unsigned long start,
+ size_t fault_in_writeable(char __user *uaddr, size_t size)
+ {
+ 	const unsigned long start = (unsigned long)uaddr;
+-	const unsigned long end = start + size;
+-	unsigned long cur;
++	unsigned long end, cur;
+ 
+ 	if (unlikely(size == 0))
+ 		return 0;
+ 	if (!user_write_access_begin(uaddr, size))
+ 		return size;
+ 
+-	/* Stop once we overflow to 0. */
+-	for (cur = start; cur && cur < end; cur = PAGE_ALIGN_DOWN(cur + PAGE_SIZE))
++	/* Page-aligned end of the range, 0 if it reaches the top. */
++	if (check_add_overflow(start, size, &end))
++		end = 0;
++	else
++		end = PAGE_ALIGN(end);
++
++	for (cur = start; cur != end; cur = PAGE_ALIGN_DOWN(cur + PAGE_SIZE))
+ 		unsafe_put_user(0, (char __user *)cur, out);
+ out:
+ 	user_write_access_end();
+@@ -2137,17 +2141,21 @@ EXPORT_SYMBOL(fault_in_subpage_writeable);
+ size_t fault_in_safe_writeable(const char __user *uaddr, size_t size)
+ {
+ 	const unsigned long start = (unsigned long)uaddr;
+-	const unsigned long end = start + size;
+-	unsigned long cur;
++	unsigned long end, cur;
+ 	struct mm_struct *mm = current->mm;
+ 	bool unlocked = false;
+ 
+ 	if (unlikely(size == 0))
+ 		return 0;
+ 
++	/* Page-aligned end of the range, 0 if it reaches the top. */
++	if (check_add_overflow(start, size, &end))
++		end = 0;
++	else
++		end = PAGE_ALIGN(end);
++
+ 	mmap_read_lock(mm);
+-	/* Stop once we overflow to 0. */
+-	for (cur = start; cur && cur < end; cur = PAGE_ALIGN_DOWN(cur + PAGE_SIZE))
++	for (cur = start; cur != end; cur = PAGE_ALIGN_DOWN(cur + PAGE_SIZE))
+ 		if (fixup_user_fault(mm, cur, FAULT_FLAG_WRITE, &unlocked))
+ 			break;
+ 	mmap_read_unlock(mm);
+@@ -2169,8 +2177,7 @@ EXPORT_SYMBOL(fault_in_safe_writeable);
+ size_t fault_in_readable(const char __user *uaddr, size_t size)
+ {
+ 	const unsigned long start = (unsigned long)uaddr;
+-	const unsigned long end = start + size;
+-	unsigned long cur;
++	unsigned long end, cur;
+ 	volatile char c;
+ 
+ 	if (unlikely(size == 0))
+@@ -2178,8 +2185,13 @@ size_t fault_in_readable(const char __user *uaddr, size_t size)
+ 	if (!user_read_access_begin(uaddr, size))
+ 		return size;
+ 
+-	/* Stop once we overflow to 0. */
+-	for (cur = start; cur && cur < end; cur = PAGE_ALIGN_DOWN(cur + PAGE_SIZE))
++	/* Page-aligned end of the range, 0 if it reaches the top. */
++	if (check_add_overflow(start, size, &end))
++		end = 0;
++	else
++		end = PAGE_ALIGN(end);
++
++	for (cur = start; cur != end; cur = PAGE_ALIGN_DOWN(cur + PAGE_SIZE))
+ 		unsafe_get_user(c, (const char __user *)cur, out);
+ out:
+ 	user_read_access_end();
+-- 
+2.47.3
+

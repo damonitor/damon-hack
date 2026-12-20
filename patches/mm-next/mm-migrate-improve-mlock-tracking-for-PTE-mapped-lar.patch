@@ -1,0 +1,60 @@
+From: Wandun Chen <chenwandun@lixiang.com>
+Date: Fri, 13 Nov 2026 16:39:27 +0800
+Subject: [PATCH] mm/migrate: improve mlock tracking for PTE-mapped large
+ folios
+
+Commit ab521b4142aa ("mm/rmap: improve mlock tracking for large folios")
+mlocks a large folio when all its pages are added in one rmap operation.
+However, when a PTE-mapped large folio is migrated, remove_migration_pte()
+restores PTEs individually, passing nr_pages = 1 to the rmap helpers. As a
+result, PG_mlocked is not set on the destination folio.
+
+Reclaim can restore mlock in try_to_unmap(), but Mlocked in /proc/meminfo
+remains undercounted until that scan occurs.
+
+Restore mlock once the full mapping has been restored in a locked VMA
+under one page table lock, rather than waiting for try_to_unmap() to
+restore the mlock state.
+
+Reviewed-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Signed-off-by: Wandun Chen <chenwandun@lixiang.com>
+Link: https://patch.msgid.link/20261113083927.2727599-1-chenwandun1@gmail.com
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/migrate.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 16d2ab90491f6..63043c51a193c 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -353,6 +353,7 @@ static bool remove_migration_pte(struct folio *folio,
+ {
+ 	struct rmap_walk_arg *rmap_walk_arg = arg;
+ 	DEFINE_FOLIO_VMA_WALK(pvmw, rmap_walk_arg->folio, vma, addr, PVMW_SYNC | PVMW_MIGRATION);
++	unsigned long ptes = 0;
+ 
+ 	while (page_vma_mapped_walk(&pvmw)) {
+ 		rmap_t rmap_flags = RMAP_NONE;
+@@ -457,9 +458,16 @@ static bool remove_migration_pte(struct folio *folio,
+ 			else
+ 				folio_add_file_rmap_pte(folio, new, vma);
+ 			set_pte_at(vma->vm_mm, pvmw.address, pvmw.pte, pte);
++
++			ptes++;
+ 		}
+-		if (READ_ONCE(vma->vm_flags) & VM_LOCKED)
++		if (READ_ONCE(vma->vm_flags) & VM_LOCKED) {
++			if (folio_test_large(folio) &&
++			    ptes == folio_nr_pages(folio) &&
++			    !(pvmw.flags & PVMW_PGTABLE_CROSSED))
++				mlock_vma_folio(folio, vma);
+ 			mlock_drain_local();
++		}
+ 
+ 		trace_remove_migration_pte(pvmw.address, pte_val(pte),
+ 					   compound_order(new));
+-- 
+2.47.3
+

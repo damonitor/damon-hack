@@ -1,0 +1,60 @@
+From: Qiliang Yuan <qiliang.yuan@linux.dev>
+Date: Mon, 30 Nov 2026 01:37:51 -0500
+Subject: [PATCH] mm/memory_hotplug: return early from try_online_node() for
+ online nodes
+
+cpu_up() calls try_online_node() for the node of every CPU it brings up,
+so that a CPU on a memoryless node that is not online yet gets its node
+onlined first. try_online_node() takes mem_hotplug_lock for write with
+mem_hotplug_begin() before it checks whether the node is online.
+
+mem_hotplug_lock is a percpu rwsem, and taking it for write waits for an
+RCU grace period unless another writer released it shortly before.
+Bringing a CPU online through sysfs, as done when hot-adding vCPUs to a
+VM, therefore waits for a grace period although the node of the CPU is
+almost always online already.
+
+Check node_online() before taking the lock. A node with present CPUs is
+never offlined, see try_offline_node(), so the node of the CPU being
+brought up cannot go offline concurrently.
+
+Onlining CPUs of a 32-vCPU VM through sysfs, base and patched kernels
+alternating over 4 rounds of 5 runs, median of the 20 runs and
+interquartile range in parentheses; "single" onlines one CPU 0.3 s after
+taking it offline, "16 in a row" onlines CPUs 16-31 back to back:
+
+  case                 before (ms)           after (ms)   change
+  single          24.8 (24.2-25.9)     16.7 (15.9-17.3)     -33%
+  16 in a row  143.1 (139.8-147.2)  130.0 (127.3-133.7)      -9%
+
+Signed-off-by: Qiliang Yuan <qiliang.yuan@linux.dev>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Link: https://patch.msgid.link/20261130-feat-memhp-try-online-node-v1-1-b65dd4a9af92@linux.dev
+Acked-by: Oscar Salvador (SUSE) <osalvador@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/memory_hotplug.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/mm/memory_hotplug.c b/mm/memory_hotplug.c
+index 944ea6fd88562..eb50d6e0fe48d 100644
+--- a/mm/memory_hotplug.c
++++ b/mm/memory_hotplug.c
+@@ -1299,6 +1299,14 @@ int try_online_node(int nid)
+ {
+ 	int ret;
+ 
++	/*
++	 * A node with present CPUs is never offlined, see try_offline_node().
++	 * Skip mem_hotplug_begin(), which waits for an RCU grace period, when
++	 * the node is already online.
++	 */
++	if (node_online(nid))
++		return 0;
++
+ 	mem_hotplug_begin();
+ 	ret =  __try_online_node(nid, true);
+ 	mem_hotplug_done();
+-- 
+2.47.3
+

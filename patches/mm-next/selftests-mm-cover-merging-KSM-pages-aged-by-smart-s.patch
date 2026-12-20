@@ -1,0 +1,211 @@
+From: Qiliang Yuan <odys.yuan@gmail.com>
+Date: Sun, 8 Nov 2026 20:22:54 -0500
+Subject: [PATCH] selftests/mm: cover merging KSM pages aged by smart scan
+
+ksm_functional_tests checks merging and unmerging with ksmd's default
+settings, but nothing there exercises smart scan, which skips pages KSM
+has failed to merge for a while.
+
+Smart scan used to time those skips per page, so two identical pages
+that became mergeable some scans apart could end up never being looked
+at in the same scan, and were never merged. "mm/ksm: align smart scan
+skips with the scan number" fixed that.
+
+Add ksm_get_smart_scan() and ksm_set_smart_scan() to vm_util, and a
+case that enables smart scan, lets sixteen unique pages age for a dozen
+scans, then makes a duplicate of each mergeable one scan apart, and
+expects every pair to be merged 32 scans later:
+
+  kernel               failures, two boots
+  before the fix       20/20, 20/20
+  with the fix          0/20,  0/20
+
+Signed-off-by: Qiliang Yuan <odys.yuan@gmail.com>
+Tested-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Xu Xin (vivo) <xu.xin@linux.dev>
+Link: https://patch.msgid.link/20261108-bug-mm-ksm-smart-scan-align-skips-v4-5-86be8fe77e7a@gmail.com
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ .../selftests/mm/ksm_functional_tests.c       | 89 ++++++++++++++++++-
+ tools/testing/selftests/mm/vm_util.c          | 36 ++++++++
+ tools/testing/selftests/mm/vm_util.h          |  2 +
+ 3 files changed, 126 insertions(+), 1 deletion(-)
+
+diff --git a/tools/testing/selftests/mm/ksm_functional_tests.c b/tools/testing/selftests/mm/ksm_functional_tests.c
+index 31c06c72203fd..135191f99962d 100644
+--- a/tools/testing/selftests/mm/ksm_functional_tests.c
++++ b/tools/testing/selftests/mm/ksm_functional_tests.c
+@@ -695,6 +695,92 @@ static void test_fork_ksm_merging_page_count(void)
+ 	munmap(map, size);
+ }
+ 
++static void test_merge_aged_pairs(void)
++{
++	const unsigned int pairs = 16;
++	const unsigned long size = 2 * pairs * pagesize;
++	int old_smart_scan;
++	unsigned int i;
++	char *map;
++
++	ksft_print_msg("[RUN] %s\n", __func__);
++
++	old_smart_scan = ksm_get_smart_scan();
++	if (old_smart_scan < 0) {
++		ksft_test_result_skip("smart_scan not supported\n");
++		return;
++	}
++	if (ksm_set_smart_scan(true) < 0) {
++		ksft_test_result_fail("Enabling smart_scan failed\n");
++		return;
++	}
++
++	if (ksm_stop() < 0) {
++		ksft_test_result_fail("Disabling (unmerging) KSM failed\n");
++		goto restore;
++	}
++
++	map = mmap(NULL, size, PROT_READ | PROT_WRITE,
++		   MAP_PRIVATE | MAP_ANON, -1, 0);
++	if (map == MAP_FAILED) {
++		ksft_test_result_fail("mmap() failed\n");
++		goto restore;
++	}
++	if (madvise(map, size, MADV_NOHUGEPAGE) && errno != EINVAL) {
++		ksft_test_result_fail("MADV_NOHUGEPAGE failed\n");
++		goto unmap;
++	}
++
++	/*
++	 * Page i of the first half and page i of the second half form a
++	 * pair with content no other page shares.
++	 */
++	for (i = 0; i < pairs; i++) {
++		memset(map + i * pagesize, i + 1, pagesize);
++		memset(map + (pairs + i) * pagesize, i + 1, pagesize);
++	}
++
++	/* Let the first page of each pair age without a duplicate. */
++	if (madvise(map, size / 2, MADV_MERGEABLE)) {
++		ksft_test_result_fail("MADV_MERGEABLE failed\n");
++		goto unmap;
++	}
++	if (ksm_start() < 0 || ksm_wait_full_scans(12) < 0) {
++		ksft_test_result_fail("Running KSM failed\n");
++		goto unmap;
++	}
++
++	/*
++	 * Make the duplicates mergeable one scan apart so that each pair
++	 * starts out with a different distance in scans.
++	 */
++	for (i = 0; i < pairs; i++) {
++		if (madvise(map + (pairs + i) * pagesize, pagesize,
++			    MADV_MERGEABLE)) {
++			ksft_test_result_fail("MADV_MERGEABLE failed\n");
++			goto unmap;
++		}
++		if (ksm_wait_full_scans(1) < 0) {
++			ksft_test_result_fail("Running KSM failed\n");
++			goto unmap;
++		}
++	}
++
++	if (ksm_wait_full_scans(32) < 0) {
++		ksft_test_result_fail("Running KSM failed\n");
++		goto unmap;
++	}
++
++	ksft_test_result(ksm_get_self_merging_pages() == 2 * pairs,
++			 "Pages aged by smart scan got merged\n");
++unmap:
++	ksm_stop();
++	munmap(map, size);
++restore:
++	if (ksm_set_smart_scan(old_smart_scan) < 0)
++		ksft_print_msg("Restoring smart_scan failed\n");
++}
++
+ static void init_global_file_handles(void)
+ {
+ 	mem_fd = open("/proc/self/mem", O_RDWR);
+@@ -720,7 +806,7 @@ static void init_global_file_handles(void)
+ 
+ int main(int argc, char **argv)
+ {
+-	unsigned int tests = 9;
++	unsigned int tests = 10;
+ 	int err;
+ 
+ 	if (argc > 1 && !strcmp(argv[1], FORK_EXEC_CHILD_PRG_NAME)) {
+@@ -753,6 +839,7 @@ int main(int argc, char **argv)
+ 	test_prctl_fork_exec();
+ 	test_prctl_unmerge();
+ 	test_fork_ksm_merging_page_count();
++	test_merge_aged_pairs();
+ 
+ 	err = ksft_get_fail_cnt();
+ 	if (err)
+diff --git a/tools/testing/selftests/mm/vm_util.c b/tools/testing/selftests/mm/vm_util.c
+index 8184691211acc..f26f9e4bfdbe9 100644
+--- a/tools/testing/selftests/mm/vm_util.c
++++ b/tools/testing/selftests/mm/vm_util.c
+@@ -992,6 +992,42 @@ int ksm_use_zero_pages(void)
+ 	return ret == 1 ? 0 : -EIO;
+ }
+ 
++int ksm_get_smart_scan(void)
++{
++	int smart_scan_fd;
++	char buf;
++	ssize_t ret;
++
++	smart_scan_fd = open("/sys/kernel/mm/ksm/smart_scan", O_RDONLY);
++	if (smart_scan_fd < 0)
++		return -errno;
++
++	ret = pread(smart_scan_fd, &buf, 1, 0);
++	close(smart_scan_fd);
++	if (ret < 0)
++		return -errno;
++	if (ret != 1)
++		return -EIO;
++
++	return buf == '1';
++}
++
++int ksm_set_smart_scan(bool enable)
++{
++	int smart_scan_fd;
++	ssize_t ret;
++
++	smart_scan_fd = open("/sys/kernel/mm/ksm/smart_scan", O_WRONLY);
++	if (smart_scan_fd < 0)
++		return -errno;
++
++	ret = write(smart_scan_fd, enable ? "1" : "0", 1);
++	close(smart_scan_fd);
++	if (ret < 0)
++		return -errno;
++	return ret == 1 ? 0 : -EIO;
++}
++
+ int ksm_wait_full_scans(long nr)
+ {
+ 	long start_scans, end_scans;
+diff --git a/tools/testing/selftests/mm/vm_util.h b/tools/testing/selftests/mm/vm_util.h
+index 7e00030077d2f..ab1325dc65800 100644
+--- a/tools/testing/selftests/mm/vm_util.h
++++ b/tools/testing/selftests/mm/vm_util.h
+@@ -163,6 +163,8 @@ long ksm_get_self_zero_pages(void);
+ long ksm_get_self_merging_pages(void);
+ long ksm_get_full_scans(void);
+ int ksm_wait_full_scans(long nr);
++int ksm_get_smart_scan(void);
++int ksm_set_smart_scan(bool enable);
+ int ksm_use_zero_pages(void);
+ int ksm_start(void);
+ int ksm_stop(void);
+-- 
+2.47.3
+

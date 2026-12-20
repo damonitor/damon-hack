@@ -1,0 +1,58 @@
+From: "Vlastimil Babka (SUSE)" <vbabka@kernel.org>
+Date: Tue, 8 Dec 2026 19:12:02 +0100
+Subject: [PATCH] mm, page_alloc: honour defrag_mode in the bulk allocation
+
+Sashiko reports that alloc_pages_bulk_noprof() does not ever set
+ALLOC_NOFRAGMENT despite the comment saying that it can be set.
+The biggest impact of this omission is for the defrag_mode, but it can
+also lead to unintended ZONE_NORMAL fragmentation where the regular
+allocation would fall back to ZONE_DMA32 instead.
+
+Thus add an alloc_flags_nofragment() call as in the non-bulk allocation.
+The downside might be worse performance of bulk allocations once
+pcplists are exhausted, but that's the intended tradeoff of
+fragmentation protection, especially with defrag_mode.
+
+As a side-effect, ALLOC_KSWAPD will also be added, which may result in
+try_to_claim_block() setting ZONE_BOOSTED_WATERMARK. It's not wrong to
+do that.
+
+Fixes: 387ba26fb1cb ("mm/page_alloc: add a bulk page allocator")
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/#/bug/linux-fefe4798-e704-4f54-a5f3-bfa0da952689
+Reviewed-by: Harry Yoo (Meta) <harry@kernel.org>
+Link: https://patch.msgid.link/20261208-page_alloc-sashiko-fixes-v1-2-ee7f3bb197d4@kernel.org
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+---
+ mm/page_alloc.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index ff2a684f87a20..893bc3a34acc9 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -5316,18 +5316,19 @@ unsigned long alloc_pages_bulk_noprof(gfp_t gfp, int preferred_nid,
+ 		goto failed;
+ #endif
+ 
+-	/* May set ALLOC_NOFRAGMENT, fragmentation will return 1 page. */
+ 	gfp &= gfp_allowed_mask;
+ 	gfp = current_gfp_context(gfp);
+ 	zonelist_iter_cookie = zonelist_iter_sample();
+ 	if (!prepare_alloc_pages(gfp, 0, preferred_nid, nodemask, &ac, &gfp, &alloc_flags))
+ 		goto out;
+ 
++	/* May set ALLOC_NOFRAGMENT, fragmentation will return 1 page. */
++	alloc_flags |= alloc_flags_nofragment(zonelist_zone(ac.preferred_zoneref), gfp);
++
+ 	/* Read once; see get_page_from_freelist(). */
+ 	preferred_zone = zonelist_zone(ac.preferred_zoneref);
+ 	if (!preferred_zone)
+ 		goto failed;
+-
+ 	/* Find an allowed local zone that meets the low watermark. */
+ 	z = ac.preferred_zoneref;
+ 	for_next_zone_zonelist_nodemask(zone, z, ac.highest_zoneidx, ac.nodemask) {
+-- 
+2.47.3
+

@@ -1,0 +1,57 @@
+From: "David Hildenbrand (Arm)" <david@kernel.org>
+Date: Fri, 4 Dec 2026 13:49:55 +0100
+Subject: [PATCH] mm/shmem: fix commit limit bypass with very large shmem sizes
+
+VM_ACCT() uses PAGE_ALIGN() on a loff_t, a signed type, which overflows
+for sizes in the last page up to LLONG_MAX (MAX_LFS_FILESIZE on 64-bit).
+
+With the default shmmax and shmall, userspace can trigger this through
+shmget(IPC_PRIVATE, LLONG_MAX, IPC_CREAT).
+
+Consequently, the resulting negative count makes __vm_enough_memory()
+succeed and lowers vm_committed_as such that it will go negative. This
+effectively disables the commit limit with vm.overcommit_memory = 2 for
+as long as the shmem file exists.
+
+Let's fix it by avoiding PAGE_ALIGN() and just using DIV_ROUND_UP_POW2(),
+which cannot overflow. We now reject such problematic sizes with ENOMEM,
+like any other size above the limit.
+
+On 32-bit, VM_ACCT() can still return numbers that don't fit into
+the long that __vm_enough_memory() consumes. However, only ftruncate()
+to 8 TiB or more, through an fd obtained via /proc/$PID/map_files for a
+shared anonymous mapping, can trigger that, which requires CAP_SYS_ADMIN
+or CAP_CHECKPOINT_RESTORE. So we'll leave that alone for now.
+
+This has low urgency, as it only affects systems with
+vm.overcommit_memory = 2.
+
+Fixes: 09cbfeaf1a5a ("mm, fs: get rid of PAGE_CACHE_* and page_cache_{get,release} macros")
+Cc: stable@vger.kernel.org
+Reported-by: Chris Mason <mason@kernel.org>
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Link: https://patch.msgid.link/20261204-fixes_core_3-v2-4-9aad65727632@kernel.org
+Reviewed-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/shmem.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 0f6332173e434..5e19ab3cf867a 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -88,7 +88,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
+ 
+ #include "internal.h"
+ 
+-#define VM_ACCT(size)    (PAGE_ALIGN(size) >> PAGE_SHIFT)
++#define VM_ACCT(size)    DIV_ROUND_UP_POW2(size, PAGE_SIZE)
+ 
+ /* Pretend that each entry is of this size in directory's i_size */
+ #define BOGO_DIRENT_SIZE 20
+-- 
+2.47.3
+

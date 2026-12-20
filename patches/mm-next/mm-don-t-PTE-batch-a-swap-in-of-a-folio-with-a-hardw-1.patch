@@ -1,0 +1,52 @@
+From: Usama Arif <usama.arif@linux.dev>
+Date: Mon, 23 Nov 2026 08:32:08 -0800
+Subject: [PATCH] mm: don't PTE-batch a swap-in of a folio with a
+ hardware-poisoned page
+
+do_swap_page() checks PageHWPoison() on the faulting page, but the
+large-folio batching path then maps the rest of the folio without
+looking at its other pages. A poisoned page that is not the one being
+faulted gets mapped anyway, and the fault that would have reported it
+never happens.
+
+Skip batching for such an anon folio and let each page take its own
+fault, where the existing check catches it. do_set_pmd() already backs
+off the same way.
+
+Leave a freshly read folio alone: it is not anon yet and can only be
+mapped as a whole, and falling back would free it with the poisoned
+page still in it, which the retried fault can then get back from the
+page allocator.
+
+Fixes: 508758960b8d ("mm: swap: entirely map large folios found in swapcache")
+Cc: stable@vger.kernel.org
+Signed-off-by: Usama Arif <usama.arif@linux.dev>
+Reviewed-by: Joshua Hahn <joshua.hahnjy@gmail.com>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Reviewed-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Reviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Link: https://patch.msgid.link/20261123163301.1568240-3-usama.arif@linux.dev
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/memory.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/mm/memory.c b/mm/memory.c
+index 59b5510c0d91a..3811dd8a4c10f 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5151,6 +5151,11 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 		pte_t *folio_ptep;
+ 		pte_t folio_pte;
+ 
++		/* A poisoned page in the folio must take its own fault. */
++		if (folio_test_anon(folio) &&
++		    folio_contain_hwpoisoned_page(folio))
++			goto check_folio;
++
+ 		folio_pte_range(folio, vma, address, idx, &folio_start,
+ 				&folio_end);
+ 		if (unlikely((folio_end - folio_start) >> PAGE_SHIFT != nr))
+-- 
+2.47.3
+

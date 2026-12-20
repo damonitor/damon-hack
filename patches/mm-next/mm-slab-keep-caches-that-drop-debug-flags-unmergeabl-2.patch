@@ -1,0 +1,79 @@
+From: Chris Mason <mason@kernel.org>
+Date: Tue, 1 Dec 2026 19:16:04 +0100
+Subject: [PATCH] mm/slab: keep caches that drop debug flags unmergeable
+
+When slab_debug boot parameter contains the O flag and a list of caches,
+two caches can get the same id in /sys/kernel/slab, so sysfs warns about
+a duplicate filename and one of them is missing there as a result.
+
+create_unique_id() builds the id of a mergeable cache from its size and
+flags, so caches that are mergeable and result in the same unique id
+must get merged - otherwise a duplicate id would try to be created.
+
+But find_mergeable() doesn't merge a new cache that has (at that point)
+debug flags, and with O do_kmem_cache_create() later drops the flags
+that store metadata if they raise the minimum slab order, and the cache
+can become mergeable again, but too late. An example with the id:
+
+    slab_debug=OU,sgpool-128
+
+    biovec-max   mergeable                              :0004096
+    sgpool-128   has U, so not merged into biovec-max
+                 later U dropped, so mergeable          :0004096
+
+sysfs_slab_add() has a check for such caches since commit 11066386efa6
+("slub: fix sysfs duplicate filename creation when slub_debug=O") but it
+tests only the global slub_debug, and flags given for a list of caches
+don't end up there.
+
+The fix used here is to mark the cache unmergeable when its debug flags
+are dropped. With that, we can also effectively revert commit
+11066386efa6 since the global slub_debug is covered by this fix too.
+
+Ideally we would evaluate mergeability with the O flag precisely
+(dropping the U soon enough to merge) but that would be a more involved
+change and probably not worth the effort.
+
+[vbabka: revert 11066386efa6, tweak commit message, address sashiko
+feedback]
+
+Fixes: e17f1dfba37b ("mm, slub: extend slub_debug syntax for multiple blocks")
+Cc: stable@vger.kernel.org
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Co-developed-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+Reviewed-by: Harry Yoo (Meta) <harry@kernel.org>
+Link: https://patch.msgid.link/20261201-slab-ai-fixes-v2-3-7419dfbd3bac@kernel.org
+Signed-off-by: Harry Yoo (Meta) <harry@kernel.org>
+---
+ mm/slub.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/mm/slub.c b/mm/slub.c
+index 142ba21f28291..8432db3e14f85 100644
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -8876,6 +8876,8 @@ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
+ 		if (get_order(s->size) > get_order(s->object_size)) {
+ 			s->flags &= ~DEBUG_METADATA_FLAGS;
+ 			s->offset = 0;
++			/* Created as unmergeable, so it has to stay so */
++			s->flags |= SLAB_NO_MERGE;
+ 			if (!calculate_sizes(args, s))
+ 				goto out;
+ 		}
+@@ -9839,10 +9841,6 @@ static int sysfs_slab_add(struct kmem_cache *s)
+ 	struct kset *kset = cache_kset(s);
+ 	int unmergeable = slab_unmergeable(s);
+ 
+-	if (!unmergeable && disable_higher_order_debug &&
+-			(slub_debug & DEBUG_METADATA_FLAGS))
+-		unmergeable = 1;
+-
+ 	if (unmergeable) {
+ 		/*
+ 		 * Slabcache can never be merged so we can use the name proper.
+-- 
+2.47.3
+

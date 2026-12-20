@@ -1,0 +1,150 @@
+From: Baolin Wang <baolin.wang@linux.alibaba.com>
+Date: Thu, 10 Dec 2026 09:36:35 +0800
+Subject: [PATCH] mm: shmem: poison the full folio range on swapin error
+
+shmem_set_folio_swapin_error() can poison a large swap entry, but drops
+swap references and accounting for the entire cached folio. If the large
+swap entry has been split, the remaining entries refer to freed swap slots.
+
+A possible race is, initially, S is an order-2 large swap entry and the
+swap cache is empty. On synchronous swap devices, three swapins of the
+same index can race:
+
+  CPU0 (stale order)      CPU1 (allocation)      CPU2 (split)
+  read order=2; pause
+                         locked order-0 folio
+                                                find order-0 folio
+                                                split S -> S..S+3
+                                                wait on order-0 folio lock
+                         memcg charge fails
+                         delete/unlock order-0 folio
+  resume with order=2
+  allocate order-2 folio
+  swap read fails
+  head S still matches
+  poison only S
+  drop refs for S..S+3
+
+The large swap entry retains [poison, S+1, S+2, S+3]. Later accesses can
+use stale swap references, and freeing them can decrement info->swapped
+again.
+
+To fix this issue, validate and poison the full folio range under the
+xarray lock before releasing its swap references and updating accounting,
+as shmem_add_to_page_cache() does.
+
+Additionally, propagate the -EEXIST caused by a concurrent large swap
+entry split and hole punch from shmem_set_folio_swapin_error() to evict
+the mismatched folio and retry, so that a !uptodate large folio does not
+remain stuck in the swap cache, causing later accesses to the remaining
+pages to keep failing with -EIO and swapoff to spin forever in shmem_unuse_inode().
+
+This issue is hard to hit in practice, so it's not urgent.
+
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/#/bug/linux-d56c15f0-6bb7-4cb0-8a5c-716115caab8d
+Fixes: 5c241ed8d031 ("mm/shmem, swap: improve cached mTHP handling and fix potential hang")
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Signed-off-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Link: https://patch.msgid.link/cb7e57dbeb20f8bf734bb96954665c8436a9304d.1796866196.git.baolin.wang@linux.alibaba.com
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/shmem.c | 64 +++++++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 40fa7e3e507f3..50ebd49a0cc79 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2469,22 +2469,43 @@ static void shmem_replace_folio(struct folio **foliop, struct folio *new)
+ 	folio_put_refs(old, nr_pages + 1);
+ }
+ 
+-static void shmem_set_folio_swapin_error(struct inode *inode, pgoff_t index,
+-					 struct folio *folio, swp_entry_t swap)
++static int shmem_set_folio_swapin_error(struct inode *inode, pgoff_t index,
++		struct folio *folio, swp_entry_t swap, gfp_t gfp)
+ {
+ 	struct address_space *mapping = inode->i_mapping;
+-	swp_entry_t swapin_error;
+-	void *old;
+-	int nr_pages;
+-
+-	swapin_error = make_poisoned_swp_entry();
+-	old = xa_cmpxchg_irq(&mapping->i_pages, index,
+-			     swp_to_radix_entry(swap),
+-			     swp_to_radix_entry(swapin_error), 0);
+-	if (old != swp_to_radix_entry(swap))
+-		return;
++	XA_STATE_ORDER(xas, &mapping->i_pages, index, folio_order(folio));
++	swp_entry_t swapin_error = make_poisoned_swp_entry();
++	const unsigned long nr_pages = folio_nr_pages(folio);
++	swp_entry_t iter;
++	void *entry;
++
++	gfp &= GFP_RECLAIM_MASK;
++	do {
++		iter = swap;
++		xas_lock_irq(&xas);
++		xas_for_each_conflict(&xas, entry) {
++			if (entry != swp_to_radix_entry(iter)) {
++				xas_set_err(&xas, -EEXIST);
++				goto unlock;
++			}
++
++			iter.val += 1UL << xas_get_order(&xas);
++		}
++
++		/* Require complete coverage by the expected swap entries. */
++		if (iter.val - nr_pages != swap.val) {
++			xas_set_err(&xas, -EEXIST);
++			goto unlock;
++		}
++
++		xas_store(&xas, swp_to_radix_entry(swapin_error));
++unlock:
++		xas_unlock_irq(&xas);
++	} while (xas_nomem(&xas, gfp));
++
++	if (xas_error(&xas))
++		return xas_error(&xas);
+ 
+-	nr_pages = folio_nr_pages(folio);
+ 	folio_wait_writeback(folio);
+ 	folio_put_swap(folio, NULL);
+ 	swap_cache_del_folio(folio);
+@@ -2493,6 +2514,8 @@ static void shmem_set_folio_swapin_error(struct inode *inode, pgoff_t index,
+ 	 * for the freed swap pages.
+ 	 */
+ 	shmem_recalc_inode(inode, 0, -nr_pages);
++
++	return 0;
+ }
+ 
+ static int shmem_split_large_entry(struct inode *inode, pgoff_t index,
+@@ -2739,8 +2762,19 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ failed:
+ 	if (shmem_confirm_swap(mapping, index, swap) < 0)
+ 		error = -EEXIST;
+-	if (error == -EIO)
+-		shmem_set_folio_swapin_error(inode, index, folio, swap);
++	if (error == -EIO) {
++		int ret;
++
++		/*
++		 * Propagate -EEXIST to evict the mismatched folio and retry, in case
++		 * a !uptodate large folio remains stuck in the swap cache, causing
++		 * later accesses to the surviving pages to keep failing with -EIO
++		 * and an endless swapoff retry loop.
++		 */
++		ret = shmem_set_folio_swapin_error(inode, index, folio, swap, gfp);
++		if (ret)
++			error = ret;
++	}
+ 	/*
+ 	 * A large folio that does not fit the mapping, e.g. because its swap
+ 	 * entries were freed and reused, would be found again on every retry.
+-- 
+2.47.3
+

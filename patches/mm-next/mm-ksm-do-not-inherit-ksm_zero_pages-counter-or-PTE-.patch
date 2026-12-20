@@ -1,0 +1,138 @@
+From: "Xu Xin (vivo)" <xu.xin@linux.dev>
+Date: Tue, 1 Dec 2026 15:46:53 +0800
+Subject: [PATCH] mm/ksm: do not inherit ksm_zero_pages counter or PTE markers
+ on fork
+
+As documented in Documentation/admin-guide/mm/ksm.rst, ksm_zero_pages
+accounts only for zero pages actually placed by KSM.  However, the
+current implementation wrongly accounts for forked zero-page PTEs as
+KSM's contribution, inflating both the child's per-mm counter and the
+global ksm_zero_pages counter.
+
+Originally, commit e2942062e01d ("ksm: count all zero pages placed by
+KSM") marked KSM-placed zero-page PTEs with the dirty bit for unmap
+accounting, but forgot to clear this marker during fork().  Later, to
+prevent ksm_might_unmap_zero_page() from underflowing the counters on
+child exit[1], commit 4d6fc29f3634 ("mm/ksm: fix incorrect KSM counter
+handling in mm_struct during fork") kept the child's inherited per-mm
+counter and added it to the global counter.
+
+Instead of inflating the counters, fix the root cause by resetting the
+child's mm->ksm_zero_pages to 0 in ksm_fork() and clearing the KSM
+zero-page marker via ksm_fork_pte() when copying present PTEs in
+copy_present_ptes().  With the marker cleared,
+ksm_might_unmap_zero_page() will not decrement the counters on child
+exit, MADV_UNMERGEABLE in the child will not unnecessarily unshare
+inherited zero pages, and the global counter remains untouched.
+
+[1] https://lore.kernel.org/all/53a7bf3d-843d-4e19-b0a3-cc6852fe72c1@redhat.com/
+
+Fixes: 4d6fc29f3634 ("mm/ksm: fix incorrect KSM counter handling in mm_struct during fork")
+Cc: stable@vger.kernel.org
+Tested-by: Karl Mehltretter <kmehltretter@gmail.com>
+Signed-off-by: Xu Xin (vivo) <xu.xin@linux.dev>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Link: https://patch.msgid.link/20261201074653.540214-1-xu.xin@linux.dev
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ Documentation/admin-guide/mm/ksm.rst |  7 ++++++-
+ include/linux/ksm.h                  | 24 +++++++++++++++++++++---
+ mm/memory.c                          |  5 ++++-
+ 3 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/admin-guide/mm/ksm.rst b/Documentation/admin-guide/mm/ksm.rst
+index c329ca747b8c4..8968ae3f55c0a 100644
+--- a/Documentation/admin-guide/mm/ksm.rst
++++ b/Documentation/admin-guide/mm/ksm.rst
+@@ -214,7 +214,12 @@ stable_node_dups
+         number of duplicated KSM pages
+ ksm_zero_pages
+         how many zero pages that are still mapped into processes were mapped by
+-        KSM when deduplicating.
++        KSM when deduplicating. Note: on fork(), the child process does not
++        inherit the ``ksm_zero_pages`` counter, and any inherited KSM-placed
++        zero-page mappings are converted into ordinary shared zero-page
++        mappings. Consequently, these mappings are neither accounted for in
++        the child's counter nor unshared when ``MADV_UNMERGEABLE`` is called
++        in the child.
+ 
+ When ``use_zero_pages`` is/was enabled, the sum of ``pages_sharing`` +
+ ``ksm_zero_pages`` represents the actual number of pages saved by KSM.
+diff --git a/include/linux/ksm.h b/include/linux/ksm.h
+index 596c04ca73268..3d57b6a3dc926 100644
+--- a/include/linux/ksm.h
++++ b/include/linux/ksm.h
+@@ -32,6 +32,16 @@ void __ksm_exit(struct mm_struct *mm);
+  */
+ #define is_ksm_zero_pte(pte)	(is_zero_pfn(pte_pfn(pte)) && pte_dirty(pte))
+ 
++/*
++ * Strip KSM information from the PTE for the child to simplify
++ * ksm_zero_pages accounting, and to indicate each deduplicated zeropage
++ * only once towards the user.
++ */
++static inline pte_t ksm_fork_zero_pte(pte_t pte)
++{
++	return pte_mkclean(pte);
++}
++
+ extern atomic_long_t ksm_zero_pages;
+ 
+ static inline void ksm_map_zero_page(struct mm_struct *mm)
+@@ -57,11 +67,9 @@ static inline void ksm_fork(struct mm_struct *mm, struct mm_struct *oldmm)
+ {
+ 	/* Adding mm to ksm is best effort on fork. */
+ 	if (mm_flags_test(MMF_VM_MERGEABLE, oldmm)) {
+-		long nr_ksm_zero_pages = atomic_long_read(&mm->ksm_zero_pages);
+-
+ 		mm->ksm_merging_pages = 0;
+ 		mm->ksm_rmap_items = 0;
+-		atomic_long_add(nr_ksm_zero_pages, &ksm_zero_pages);
++		atomic_long_set(&mm->ksm_zero_pages, 0);
+ 		__ksm_enter(mm);
+ 	}
+ }
+@@ -95,6 +103,11 @@ bool ksm_process_mergeable(struct mm_struct *mm);
+ 
+ #else  /* !CONFIG_KSM */
+ 
++static inline bool is_ksm_zero_pte(pte_t pte)
++{
++	return false;
++}
++
+ static inline vma_flags_t ksm_vma_flags(struct mm_struct *mm,
+ 		const struct file *file, vma_flags_t vma_flags)
+ {
+@@ -114,6 +127,11 @@ static inline void ksm_exit(struct mm_struct *mm)
+ {
+ }
+ 
++static inline pte_t ksm_fork_zero_pte(pte_t pte)
++{
++	return pte;
++}
++
+ static inline void ksm_might_unmap_zero_page(struct mm_struct *mm, pte_t pte)
+ {
+ }
+diff --git a/mm/memory.c b/mm/memory.c
+index 7f019afc35ca0..beb22ded07403 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1184,8 +1184,11 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
+ 	int err, nr;
+ 
+ 	page = vm_normal_page(src_vma, addr, pte);
+-	if (unlikely(!page))
++	if (unlikely(!page)) {
++		if (unlikely(is_ksm_zero_pte(pte)))
++			pte = ksm_fork_zero_pte(pte);
+ 		goto copy_pte;
++	}
+ 
+ 	folio = page_folio(page);
+ 
+-- 
+2.47.3
+

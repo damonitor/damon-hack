@@ -1,0 +1,108 @@
+From: "Vlastimil Babka (SUSE)" <vbabka@kernel.org>
+Date: Mon, 16 Nov 2026 07:47:10 +0100
+Subject: [PATCH] kasan, kunit: pin test slabs by an extra allocation
+
+The tests kmem_cache_double_free() and kmem_cache_rcu_reuse() create a
+scenario where a slab becomes empty, but rely on the implementation not
+immediately freeing it.
+
+This subtly relies on non-zero s->min_partial. It currently compile-time
+defaults to a non-zero value, but in theory a sysfs write racing with
+the kunit test could change it. More importantly, the upcoming
+CONFIG_SLUB_TINY changes will make it possible to run the kunit tests
+with s->min_partial being a compile-time zero, which means the tests can
+cause a NULL pointer dereference, or fail, respectively, as flagged by
+sashiko [1].
+
+To prevent this in a robust way, add an extra object allocation to the
+tests, that will prevent the slab being freed. Use migrate_disable() to
+prevent migration to a different NUMA node, which would place the
+allocation to a different slab. kmem_cache_rcu_reuse() already uses
+that.
+
+[1] https://sashiko.dev/#/patchset/20261024-slub_tiny_rework-v2-0-bf1419ab5ffd@kernel.org?part=8
+
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+Acked-by: Harry Yoo (Meta) <harry@kernel.org>
+Link: https://patch.msgid.link/20261116-slub_tiny_rework-v4-2-227a4b3636a5@kernel.org
+Signed-off-by: Harry Yoo (Meta) <harry@kernel.org>
+---
+ mm/kasan/kasan_test_c.c | 25 ++++++++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/mm/kasan/kasan_test_c.c b/mm/kasan/kasan_test_c.c
+index b9e167ed5be32..01cf001bf0efb 100644
+--- a/mm/kasan/kasan_test_c.c
++++ b/mm/kasan/kasan_test_c.c
+@@ -1051,22 +1051,30 @@ static void kmem_cache_oob(struct kunit *test)
+ 
+ static void kmem_cache_double_free(struct kunit *test)
+ {
+-	char *p;
++	char *p, *pin;
+ 	size_t size = 200;
+ 	struct kmem_cache *cache;
+ 
+ 	cache = kmem_cache_create("test_cache", size, 0, 0, NULL);
+ 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cache);
+ 
++	migrate_disable();
++	pin = kmem_cache_alloc(cache, GFP_KERNEL);
+ 	p = kmem_cache_alloc(cache, GFP_KERNEL);
+-	if (!p) {
++	migrate_enable();
++
++	if (!p || !pin) {
+ 		kunit_err(test, "Allocation failed: %s\n", __func__);
++		kfree(p);
++		kfree(pin);
+ 		kmem_cache_destroy(cache);
+ 		return;
+ 	}
+ 
+ 	kmem_cache_free(cache, p);
+ 	KUNIT_EXPECT_KASAN_FAIL(test, kmem_cache_free(cache, p));
++
++	kmem_cache_free(cache, pin);
+ 	kmem_cache_destroy(cache);
+ }
+ 
+@@ -1152,7 +1160,7 @@ static void kmem_cache_rcu_uaf(struct kunit *test)
+  */
+ static void kmem_cache_rcu_reuse(struct kunit *test)
+ {
+-	char *p, *p2;
++	char *p, *p2, *pin;
+ 	struct kmem_cache *cache;
+ 
+ 	KASAN_TEST_NEEDS_CONFIG_OFF(test, CONFIG_SLUB_RCU_DEBUG);
+@@ -1162,6 +1170,13 @@ static void kmem_cache_rcu_reuse(struct kunit *test)
+ 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cache);
+ 
+ 	migrate_disable();
++	pin = kmem_cache_alloc(cache, GFP_KERNEL);
++	if (!pin) {
++		kunit_err(test, "Allocation failed: %s\n", __func__);
++		migrate_enable();
++		goto destroy;
++	}
++
+ 	p = kmem_cache_alloc(cache, GFP_KERNEL);
+ 	if (!p) {
+ 		kunit_err(test, "Allocation failed: %s\n", __func__);
+@@ -1178,8 +1193,12 @@ static void kmem_cache_rcu_reuse(struct kunit *test)
+ 
+ 	kmem_cache_free(cache, p2);
+ 
++
+ out:
+ 	migrate_enable();
++	kmem_cache_free(cache, pin);
++
++destroy:
+ 	kmem_cache_destroy(cache);
+ }
+ 
+-- 
+2.47.3
+

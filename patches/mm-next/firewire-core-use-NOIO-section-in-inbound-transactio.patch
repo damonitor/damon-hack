@@ -1,0 +1,56 @@
+From: Takashi Sakamoto <o-takashi@sakamocchi.jp>
+Date: Fri, 18 Dec 2026 23:11:52 +0900
+Subject: [PATCH] firewire: core: use NOIO section in inbound transaction
+ handling
+
+The SBP-2 driver can issue asynchronous transactions during memory
+reclaim, so their response handlers may also run during reclaim.
+
+Use a NOIO section when handling inbound transactions to prevent
+recursive memory reclaim and allow the driver to safely complete
+outstanding transactions.
+
+Also document that transaction handlers must account for memory
+reclaim and apply appropriate memory allocation constraints if
+necessary.
+
+Link: https://patch.msgid.link/20261218141152.228888-1-o-takashi@sakamocchi.jp
+Signed-off-by: Takashi Sakamoto <o-takashi@sakamocchi.jp>
+---
+ drivers/firewire/core-transaction.c | 4 ++++
+ include/linux/firewire.h            | 3 ++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/firewire/core-transaction.c b/drivers/firewire/core-transaction.c
+index 0ebe70a4d4408..f8cd60c3f598c 100644
+--- a/drivers/firewire/core-transaction.c
++++ b/drivers/firewire/core-transaction.c
+@@ -935,7 +935,11 @@ __must_not_hold(&card->split_timeout.lock)
+ 		return NULL;
+ 	}
+ 
++	// Allow the SCSI over IEEE 1394 (SBP-2) driver to complete outstanding transactions
++	// safely during memory reclaim.
++	int flags = memalloc_noio_save();
+ 	request = kzalloc_flex(*request, data, DIV_ROUND_UP(length, sizeof(u32)));
++	memalloc_noio_restore(flags);
+ 	if (!request)
+ 		return NULL;
+ 	kref_init(&request->kref);
+diff --git a/include/linux/firewire.h b/include/linux/firewire.h
+index 9c563fbdbbf0f..ae00a7354a87f 100644
+--- a/include/linux/firewire.h
++++ b/include/linux/firewire.h
+@@ -364,7 +364,8 @@ union fw_transaction_callback {
+  *
+  * The contents of @request are opaque to the callback. The callback is responsible for calling
+  * fw_send_response() for @request, except for FCP registers, for which the core handles the
+- * response.
++ * response. The callback implementation is also responsible for ensuring safe operation during
++ * memory reclaim, applying appropriate memory allocation constraints if necessary.
+  *
+  * Context: Process context.
+  */
+-- 
+2.47.3
+

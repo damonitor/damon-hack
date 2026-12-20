@@ -1,0 +1,43 @@
+From: Usama Arif <usama.arif@linux.dev>
+Date: Wed, 2 Dec 2026 06:24:36 -0800
+Subject: [PATCH] mm/migrate: preserve PG_dropbehind across folio migration
+
+Migration moves PG_dirty to the new folio but not PG_dropbehind, so a
+migrated dirty dropbehind folio is cleaned without decrementing
+WB_DONTCACHE_DIRTY. The counter leaks, and every later RWF_DONTCACHE
+kick asks the flusher for that many more pages. Copy the flag along with
+PG_dirty, before the new folio becomes visible.
+
+With RWF_DONTCACHE writes and compaction running for five minutes, 1313
+to 1709 pages leaked, all of them migrated.
+
+Fixes: 88d6f128d06d ("mm: track DONTCACHE dirty pages per bdi_writeback")
+Cc: stable@vger.kernel.org
+Signed-off-by: Usama Arif <usama.arif@linux.dev>
+Reviewed-by: Jan Kara <jack@suse.cz>
+Reviewed-by: Jeff Layton <jlayton@kernel.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Link: https://patch.msgid.link/20261202142513.2951661-2-usama.arif@linux.dev
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/migrate.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 55c73623c02a6..0d890a9436283 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -674,6 +674,9 @@ static int __folio_migrate_mapping(struct address_space *mapping,
+ 		folio_clear_dirty(folio);
+ 		folio_set_dirty(newfolio);
+ 	}
++	/* WB_DONTCACHE_DIRTY counts pages that are both dirty and dropbehind */
++	if (folio_test_dropbehind(folio))
++		folio_set_dropbehind(newfolio);
+ 
+ 	if (folio_test_swapcache(folio))
+ 		__swap_cache_replace_folio(ci, folio, newfolio);
+-- 
+2.47.3
+

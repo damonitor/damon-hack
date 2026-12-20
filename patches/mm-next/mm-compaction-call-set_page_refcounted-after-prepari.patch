@@ -1,0 +1,55 @@
+From: Chris Mason <mason@kernel.org>
+Date: Wed, 9 Dec 2026 21:20:09 +0100
+Subject: [PATCH] mm/compaction: call set_page_refcounted() after preparing the
+ new page
+
+Speculative references, such as GUP-fast through a stale PTE, must not
+succeed on a page that is not fully prepared yet. For this reason,
+we changed the buddy to set the refcount to 1 (unfreeze) after
+prep_compound_page().
+
+compaction_alloc_noprof() still sets the refcount before
+prep_compound_page(). Consequently, GUP-fast can pin a large folio while
+compaction is still preparing it, which can corrupt the _pincount and
+leak folio references.
+
+Let's fix it by similarly unfreezing the folio through
+set_page_refcounted() after prep_compound_page().
+
+This has low urgency, as the race window is tiny. Still CC stable, as it
+is rather unpleasant if hit.
+
+Fixes: 733aea0b3a7b ("mm/compaction: add support for >0 order folio memory compaction.")
+Cc: stable@vger.kernel.org # v6.14+
+Signed-off-by: Chris Mason <mason@kernel.org>
+[ david: simplify description ]
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Reviewed-by: Pedro Falcato <pfalcato@suse.de>
+Link: https://patch.msgid.link/20261209-set_page_refcounted-v1-2-9608eebc4f7d@kernel.org
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+---
+ mm/compaction.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index f1b2060eb2016..c778218e91dd7 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1881,9 +1881,9 @@ static struct folio *compaction_alloc_noprof(struct folio *src, unsigned long da
+ 	dst = (struct folio *)freepage;
+ 
+ 	post_alloc_hook(&dst->page, order, __GFP_MOVABLE, ALLOC_DEFAULT);
+-	set_page_refcounted(&dst->page);
+ 	if (order)
+ 		prep_compound_page(&dst->page, order);
++	set_page_refcounted(&dst->page);
+ 	cc->nr_freepages -= 1 << order;
+ 	cc->nr_migratepages -= 1 << order;
+ 	return page_rmappable_folio(&dst->page);
+-- 
+2.47.3
+

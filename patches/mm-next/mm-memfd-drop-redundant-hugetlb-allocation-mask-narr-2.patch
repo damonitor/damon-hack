@@ -1,0 +1,71 @@
+From: Hongfu Li <lihongfu@kylinos.cn>
+Date: Thu, 19 Nov 2026 17:49:45 +0800
+Subject: [PATCH] mm/memfd: drop redundant hugetlb allocation mask narrowing
+
+memfd_alloc_folio() derives its allocation mask from htlb_alloc_mask()
+and then clears __GFP_HIGHMEM and __GFP_MOVABLE. This mask handling was
+introduced by commit 89c1905d9c14 ("mm/gup: introduce memfd_pin_folios()
+for pinning memfd folios"), when the fallback path in
+alloc_hugetlb_folio_nodemask() could still call
+alloc_migrate_hugetlb_folio() and reach the buddy allocator, so the mask
+decided the zone and migratetype of freshly allocated pages.
+
+Since commit 26a8ea80929c ("mm/hugetlb: fix memfd_pin_folios
+resv_huge_pages leak"), this call site uses alloc_hugetlb_folio_reserve(),
+which only dequeues folios from the existing hugetlb pool and never falls
+back to the buddy allocator. The mask therefore no longer decides where
+any page comes from.
+
+Long-term pinning safety no longer depends on the mask either:
+memfd_pin_folios() obtains its folios (dequeued from the pool, or freshly
+allocated) under memalloc_pin_save(), so PF_MEMALLOC_PIN makes
+dequeue_hugetlb_folio_node_exact() skip any folio that fails
+folio_is_longterm_pinnable(), and current_gfp_context() already clears
+__GFP_MOVABLE from any page allocator request made under PF_MEMALLOC_PIN.
+
+Clearing __GFP_HIGHMEM was a lowmem constraint for these folios, which
+were meant to be accessed by a DMA driver. It is not required any more:
+the users of memfd_pin_folios() work on pages and scatterlists, which
+support highmem, as does the shmem path with its default
+GFP_HIGHUSER_MOVABLE mask.
+
+Drop the narrowing, which has had no effect since 26a8ea80929c.
+
+Signed-off-by: Hongfu Li <lihongfu@kylinos.cn>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
+Acked-by: Oscar Salvador (SUSE) <osalvador@kernel.org>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Link: https://patch.msgid.link/20261119-for-memfd-v2-1-59f2d8c9752d@kylinos.cn
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/memfd.c | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/mm/memfd.c b/mm/memfd.c
+index 05088ab210bab..ce28ee2cb3c18 100644
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -79,12 +79,6 @@ struct folio *memfd_alloc_folio(struct file *memfd, pgoff_t idx)
+ 	gfp_t gfp_mask;
+ 
+ 	if (is_file_hugepages(memfd)) {
+-		/*
+-		 * The folio would most likely be accessed by a DMA driver,
+-		 * therefore, we have zone memory constraints where we can
+-		 * alloc from. Also, the folio will be pinned for an indefinite
+-		 * amount of time, so it is not expected to be migrated away.
+-		 */
+ 		struct inode *inode = file_inode(memfd);
+ 		struct hstate *h = hstate_file(memfd);
+ 		int err = -ENOMEM;
+@@ -92,7 +86,6 @@ struct folio *memfd_alloc_folio(struct file *memfd, pgoff_t idx)
+ 		u32 hash;
+ 
+ 		gfp_mask = htlb_alloc_mask(h);
+-		gfp_mask &= ~(__GFP_HIGHMEM | __GFP_MOVABLE);
+ 		idx >>= huge_page_order(h);
+ 
+ 		/*
+-- 
+2.47.3
+

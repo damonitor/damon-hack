@@ -1,0 +1,58 @@
+From: Qi Wu <shijing.wuqi@linux.alibaba.com>
+Date: Mon, 7 Dec 2026 10:24:36 -0800
+Subject: [PATCH] mm: page_alloc: do not capture HIGHATOMIC pages
+
+compaction_capture() filters CMA and isolated pages but not
+MIGRATE_HIGHATOMIC. A captured page bypasses the buddy freelists, so it
+escapes the ALLOC_HIGHATOMIC check in rmqueue_buddy() and the
+nr_free_highatomic watermark accounting: a plain blocking allocation
+can consume a page reserved for atomic allocations. HIGHATOMIC pages
+reach the hook through PCP drains, which re-read the pageblock type
+before calling __free_one_page().
+
+The gap has existed since capture was introduced; commit 7e8756d7ad22
+("mm: page_alloc: fix non-movable reclaim storm in defrag_mode")
+widened it by sending non-movable order-0 allocations through direct
+compaction when defrag_mode is enabled.
+
+Refuse HIGHATOMIC pages like CMA. The page then enters the freelists
+and the allocation falls back to get_page_from_freelist(), where the
+reserve checks apply.
+
+Found and drafted with AI assistance (Qoder). Reproduced on 7.3.7 with
+defrag_mode: order-0 GFP_KERNEL allocations in direct compaction captured
+18 HIGHATOMIC pages, freed from a hardirq timer, in 300 seconds. None are
+captured with HIGHATOMIC refused.
+
+Fixes: 5e1f0f098b46 ("mm, compaction: capture a page under direct compaction")
+Cc: stable@vger.kernel.org
+Reviewed-by: Dev Jain <dev.jain@arm.com>
+Signed-off-by: Qi Wu <shijing.wuqi@linux.alibaba.com>
+[kas: replace "build-tested only" with Qi's reproduction]
+Signed-off-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Link: https://patch.msgid.link/20261207182441.2810512-2-kas@kernel.org
+Reviewed-by: Harry Yoo (Meta) <harry@kernel.org>
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+---
+ mm/page_alloc.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 04e9002ee92ed..695540d716f41 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -735,6 +735,10 @@ compaction_capture(struct capture_control *capc, struct page *page,
+ 	    is_migrate_isolate(migratetype))
+ 		return false;
+ 
++	/* HIGHATOMIC pages are reserved for atomic allocations. */
++	if (migratetype == MIGRATE_HIGHATOMIC)
++		return false;
++
+ 	/*
+ 	 * Do not let lower order allocations pollute a movable pageblock
+ 	 * unless compaction is also requesting movable pages.
+-- 
+2.47.3
+

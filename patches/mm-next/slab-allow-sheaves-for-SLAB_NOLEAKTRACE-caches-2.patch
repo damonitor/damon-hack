@@ -1,0 +1,126 @@
+From: Breno Leitao <leitao@debian.org>
+Date: Fri, 13 Nov 2026 06:36:56 -0800
+Subject: [PATCH] slab: allow sheaves for SLAB_NOLEAKTRACE caches
+
+This is a patch that makes kmemleak cheaper to run, by letting
+kmemleak's own metadata cache use a _new_ sheaves type. The flag only
+makes that possible without recursion.
+
+The cost today:
+  * every allocation kmemleak tracks needs one kmemleak_object from
+    object_cache. An RCU callback frees it later.
+
+Why that's slow:
+  * object_cache has no sheaves, so each of those allocations and frees
+    goes to the shared slab lists under n->list_lock.
+     - On meta's fleet kmemleak kernels, list_lock is the second most
+       contended lock, after kmemleak_lock.
+     - About 88% of that wait is RCU callbacks freeing kmemleak objects.
+
+Why sheaves aren't allowed:
+  * a sheaf is a kmalloc object. Tracking it makes kmemleak allocate
+    another kmemleak_object, which needs a sheaf, and so on.
+
+When I reported the recursion in [1], I suggested keeping
+SLAB_NOLEAKTRACE caches away from sheaves, and commit e47c897a2949
+("slab: add sheaves to most caches") did that. It stopped the
+recursion, but it took the sheaves away from the whole cache, although
+only the kmemleak tracking of the sheaf itself recursed.
+
+Commit 17c38c88294d ("slab: remove cpu (partial) slabs usage from
+allocation paths"), from the same series, then left these caches with
+no per-CPU caching at all.
+
+In hindsight, skipping kmemleak only for the
+sheaf itself, as the new SLAB_ALLOC_NO_LEAKTRACE does, would have been
+the better fix.
+
+The sheaf is allocated with SLAB_ALLOC_NO_RECURSE as well, like kmalloc
+sheaves. Without it, a backing kmalloc cache that needs a new sheaf of
+its own allocates it with SLAB_ALLOC_NO_LEAKTRACE too. kmemleak then
+does not track that sheaf, and can report objects queued in it by
+kfree_rcu() as leaks.
+
+SLAB_ALLOC_NO_RECURSE also skips allocation tagging, so mark the codetag
+of these sheaves empty on free, as is done for kmalloc sheaves.
+
+Link: https://lore.kernel.org/all/aW_NK2NXVgtuzCVH@gmail.com/ [1]
+Cc: Catalin Marinas <catalin.marinas@arm.com>
+Reviewed-by: Catalin Marinas <catalin.marinas@arm.com>
+Signed-off-by: Breno Leitao <leitao@debian.org>
+Link: https://patch.msgid.link/20261113-kmemleak_sheaves-v2-1-8c557c66cec2@debian.org
+Signed-off-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+---
+ mm/slab.h |  1 +
+ mm/slub.c | 22 +++++++++++++---------
+ 2 files changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/mm/slab.h b/mm/slab.h
+index e94ac63d10dc0..7b20f10aa46a2 100644
+--- a/mm/slab.h
++++ b/mm/slab.h
+@@ -23,6 +23,7 @@
+ #define SLAB_ALLOC_NEW_SLAB	0x02 /* a flag for alloc_slab_obj_exts() */
+ #define SLAB_ALLOC_NO_RECURSE	0x04 /* prevent kmalloc() recursion */
+ #define SLAB_ALLOC_NO_OBJ_EXT	0x08 /* prevent obj_exts array allocation */
++#define SLAB_ALLOC_NO_LEAKTRACE	0x10 /* skip kmemleak tracking */
+ 
+ #define SLAB_FREE_DEFAULT	0x00 /* no flags */
+ #define SLAB_FREE_NOLOCK	0x01 /* spinning not allowed */
+diff --git a/mm/slub.c b/mm/slub.c
+index 86259c32cf592..c35a50538d002 100644
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -2848,6 +2848,14 @@ static struct slab_sheaf *__alloc_empty_sheaf(struct kmem_cache *s, gfp_t gfp,
+ 	if (s->flags & SLAB_KMALLOC)
+ 		alloc_flags |= SLAB_ALLOC_NO_RECURSE;
+ 
++	/*
++	 * kmemleak allocates its metadata from SLAB_NOLEAKTRACE caches, so
++	 * tracking their sheaves would recurse into kmemleak. NO_RECURSE stops
++	 * NO_LEAKTRACE from reaching the kmalloc cache's own sheaf allocation.
++	 */
++	if (s->flags & SLAB_NOLEAKTRACE)
++		alloc_flags |= SLAB_ALLOC_NO_LEAKTRACE | SLAB_ALLOC_NO_RECURSE;
++
+ 	sheaf_size = struct_size(sheaf, objects, capacity);
+ 	sheaf = kmalloc_flags(sheaf_size, gfp | __GFP_ZERO, alloc_flags, NUMA_NO_NODE);
+ 
+@@ -2881,7 +2889,7 @@ static void __free_empty_sheaf(struct kmem_cache *s, struct slab_sheaf *sheaf,
+ 	 * warning, therefore replace NULL with CODETAG_EMPTY to indicate
+ 	 * that the extension for this sheaf is expected to be NULL.
+ 	 */
+-	if (s->flags & SLAB_KMALLOC)
++	if (s->flags & (SLAB_KMALLOC | SLAB_NOLEAKTRACE))
+ 		mark_obj_codetag_empty(sheaf);
+ 
+ 	VM_WARN_ON_ONCE(sheaf->size > 0);
+@@ -4725,7 +4733,8 @@ bool slab_post_alloc_hook(struct kmem_cache *s, gfp_t flags, size_t size,
+ 		if (init && p[i] && !is_kfence_address(p[i]))
+ 			memset(p[i], 0, zero_size);
+ 
+-		if (alloc_flags_allow_spinning(ac->alloc_flags))
++		if (alloc_flags_allow_spinning(ac->alloc_flags) &&
++		    !(ac->alloc_flags & SLAB_ALLOC_NO_LEAKTRACE))
+ 			kmemleak_alloc_recursive(p[i], s->object_size, 1,
+ 						 s->flags, init_flags);
+ 		kmsan_slab_alloc(s, p[i], init_flags);
+@@ -7978,13 +7987,8 @@ static unsigned int calculate_sheaf_capacity(struct kmem_cache *s,
+ 	if (IS_ENABLED(CONFIG_SLUB_TINY) || s->flags & SLAB_DEBUG_FLAGS)
+ 		return 0;
+ 
+-	/*
+-	 * Bootstrap caches can't have sheaves for now (SLAB_NO_SHEAVES).
+-	 * SLAB_NOLEAKTRACE caches (e.g., kmemleak's object_cache) must not
+-	 * have sheaves to avoid recursion when sheaf allocation triggers
+-	 * kmemleak tracking.
+-	 */
+-	if (s->flags & (SLAB_NO_SHEAVES | SLAB_NOLEAKTRACE))
++	/* Bootstrap caches can't have sheaves for now (SLAB_NO_SHEAVES). */
++	if (s->flags & SLAB_NO_SHEAVES)
+ 		return 0;
+ 
+ 	/*
+-- 
+2.47.3
+

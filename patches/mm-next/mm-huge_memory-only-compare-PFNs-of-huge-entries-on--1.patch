@@ -1,0 +1,85 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Thu, 26 Nov 2026 14:36:22 +0000
+Subject: [PATCH] mm/huge_memory: only compare PFNs of huge entries on huge
+ fault insert
+
+A driver that implements both ->fault and ->huge_fault must anticipate
+concurrent use of both.
+
+This can happen, for example, if a user calls prctl(PR_SET_THP_DISABLE)
+concurrent with faulting, as that only holds the mmap write lock and thus
+does not exclude faulting threads stabilised by VMA lock.
+
+insert_pmd() and insert_pud() have issues with this as they both assume
+that, if the page table entry being populated is not empty, it must be a
+present huge entry.
+
+This is problematic as if it is a write fault, it compares its PFN against
+the one being inserted, warning if they differ, on the assumption that the
+entry is a huge leaf.
+
+Since the entry may be a page table, this is invalid and can result in
+spurious warnings.
+
+Equally, the entry might be non-present. Nothing can install such an entry
+in the VMAs that reach this code today, but there is no reason to rely upon
+that.
+
+Therefore only examine the PFN if the entry is both present and huge, and
+otherwise simply return VM_FAULT_NOPAGE so the fault is retried and handled
+at the appropriate level.
+
+This is what already happens for a read fault, for which the existing entry
+is not examined at all.
+
+Target the commit which introduced the first driver which both mixes fault
+orders and passes the write flag for the fix (since this commit, both
+drm_gem_shmem and panthor are prey to this issue).
+
+Reported-by: Eliav Farber <farbere@amazon.com>
+Closes: https://lore.kernel.org/all/20261112051440.16140-4-farbere@amazon.com/
+Fixes: 7bfe3b8ea6e3 ("Drivers: hv: Introduce mshv_vtl driver")
+Cc: stable@vger.kernel.org
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Acked-by: Naman Jain <namjain@linux.microsoft.com>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Reviewed-by: T.J. Mercier <tjmercier@google.com>
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Link: https://patch.msgid.link/20261126-huge-pfnmap-fault-races-v4-4-feecd58bb14f@kernel.org
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/huge_memory.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 75e8641bf9ff9..fc4c94aaa16f8 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -1644,6 +1644,10 @@ static vm_fault_t insert_pmd(struct vm_area_struct *vma, unsigned long addr,
+ 		const unsigned long pfn = fop.is_folio ? folio_pfn(fop.folio) :
+ 					  fop.pfn;
+ 
++		/* We may have raced a fault which installed a page table. */
++		if (!pmd_present(*pmd) || !pmd_leaf(*pmd))
++			goto out_unlock;
++
+ 		if (write) {
+ 			if (pmd_pfn(*pmd) != pfn) {
+ 				WARN_ON_ONCE(!is_huge_zero_pmd(*pmd));
+@@ -1776,6 +1780,10 @@ static vm_fault_t insert_pud(struct vm_area_struct *vma, unsigned long addr,
+ 		const unsigned long pfn = fop.is_folio ? folio_pfn(fop.folio) :
+ 					  fop.pfn;
+ 
++		/* We may have raced a fault which installed a page table. */
++		if (!pud_present(*pud) || !pud_leaf(*pud))
++			goto out_unlock;
++
+ 		if (write) {
+ 			if (WARN_ON_ONCE(pud_pfn(*pud) != pfn))
+ 				goto out_unlock;
+-- 
+2.47.3
+

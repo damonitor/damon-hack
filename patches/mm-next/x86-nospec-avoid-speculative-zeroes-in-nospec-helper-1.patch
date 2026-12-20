@@ -1,0 +1,97 @@
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sat, 19 Dec 2026 11:30:41 -0800
+Subject: [PATCH] x86/nospec: avoid speculative zeroes in nospec helpers
+
+Alexei noticed that the "ternary_nospec_eq()" case doesn't work well for
+some cases: in order for the output to be non-speculative, the input has
+to be non-speculative too.
+
+And when using the pattern
+
+	return ternary_nospec_eq(inode->i_op, iops, inode->i_private, NULL);
+
+everything looks fine and all of the inputs are clearly non-speculative
+with no conditional branches associated with them.
+
+Except when they aren't.
+
+The NULL can be a random stale register as input to the CMOV instruction
+when the compiler *thinks* that register contains a zero.  All it takes
+is the preceding code having done a code sequence that ended up testing
+a value against zero, and the compiler will happily go "Oh, I'll use
+that register for the NULL value".
+
+Now, in theory NULL isn't really anything special, and this could happen
+for any random situation where one of the arguments to the nospec
+helpers had been tested and found to have some known previous value and
+then the value is assumed.
+
+But in practice, the zero case *is* special: a zero value is very
+common, testing against it is common, and it is also commonly the
+argument to this nospec pattern (in fact, every single current in-tree
+user of ternary_nospec_eq() ends up using it)
+
+So this adds a somewhat odd special case: if the compiler knows the
+input argument is zero at compile time, just use an explicit 'xor'
+instruction in the nospec helpers to really make it a true zero value.
+
+Pretty? No.  But it's a fairly simple workaround and doesn't make the
+code generation noticeably worse.  In my clang test, it actually somehow
+generated one less spill in net/socket.c, but in other cases it seemed
+to generate more register moves.
+
+It's hacky, and I'm not proud of it, but it makes that nospec helper a
+bit more reliable in practice.  I doubt anybody really _cares_, but when
+the whole point was to not use speculative values, let's make it so.
+
+And I'd like to say that arm64 obviously doesn't need this, because only
+a completely silly compiler would remember some speculative zero value
+in a register.  But it turns out clang is really bad at inline asm with
+multiple possible input values, and despite the asm inputs being defined
+as "rZ" to tell the compiler to just use the zero register, clang
+insists on doing exactly that same stupid thing.
+
+But at that point, I'm just throwing my hands up, and pointing fingers
+at incompetent compilers doing truly stupid things.
+
+Reported-by: Alexei Starovoitov <alexei.starovoitov@gmail.com>
+Fixes: 87ea563af75a ("x86/nospec: implement ternary_nospec() and ternary_nospec_eq() with cmov")
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ arch/x86/include/asm/barrier.h | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/x86/include/asm/barrier.h b/arch/x86/include/asm/barrier.h
+index 076b813377cbb..2801964a55ec7 100644
+--- a/arch/x86/include/asm/barrier.h
++++ b/arch/x86/include/asm/barrier.h
+@@ -45,10 +45,18 @@
+ 	__mask; })
+ 
+ #ifdef CONFIG_X86_CMOV
++
++/* Avoid compiler "I tested, and it was zero" register values */
++#define __nospec_zero(x) do {				\
++	if (__builtin_constant_p(x) && !(x))		\
++		asm("xor %k0,%k0":"=r" (x)::"cc");	\
++} while (0)
++
+ /* See ternary_nospec() */
+ static __always_inline unsigned long __ternary_nospec(unsigned long cond,
+ 		unsigned long a, unsigned long b)
+ {
++	__nospec_zero(a); __nospec_zero(b);
+ 	asm("test %[cond],%[cond]\n\t"
+ 	    "cmovne %[a],%[b]"
+ 	    : [b] "+r" (b)
+@@ -62,6 +70,7 @@ static __always_inline unsigned long __ternary_nospec(unsigned long cond,
+ static __always_inline unsigned long __ternary_nospec_eq(unsigned long x,
+ 		unsigned long y, unsigned long eq, unsigned long ne)
+ {
++	__nospec_zero(eq); __nospec_zero(ne);
+ 	asm("cmp %[y],%[x]\n\t"
+ 	    "cmove %[eq],%[ne]"
+ 	    : [ne] "+r" (ne)
+-- 
+2.47.3
+

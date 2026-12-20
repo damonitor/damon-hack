@@ -1,0 +1,52 @@
+From: Yifan Feng <evanfengff@gmail.com>
+Date: Tue, 1 Dec 2026 16:18:43 -0800
+Subject: [PATCH] tmpfs: escape the space in the mpol mount option
+
+The policy names "weighted interleave" and "prefer (many)" contain a
+space, and shmem_show_mpol() prints the name as it is.  Readers of
+/proc/mounts take the space as the end of the options field, so
+mount(8) reads back mpol=prefer and an unrelated remount replaces the
+policy:
+
+  # mount -t tmpfs -o 'mpol=prefer (many):0-1' none /mnt
+  # grep /mnt /proc/mounts
+  none /mnt tmpfs rw,relatime,inode64,mpol=prefer (many):0-1 0 0
+  # mount -o remount,size=128M /mnt
+  # grep /mnt /proc/mounts
+  none /mnt tmpfs rw,relatime,size=131072k,inode64,mpol=local 0 0
+
+With "weighted interleave" the same remount fails with EINVAL.
+
+Escape the value like the other fields of the line, so that the space
+is printed as \040.  The mount above is then shown as
+
+  none /mnt tmpfs rw,relatime,inode64,mpol=prefer\040(many):0-1 0 0
+
+and keeps its policy over the remount.
+
+Fixes: b27abaccf8e8 ("mm/mempolicy: add MPOL_PREFERRED_MANY for multiple preferred nodes")
+Signed-off-by: Yifan Feng <evanfengff@gmail.com>
+Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
+Link: https://patch.msgid.link/20261202001843.71256-1-evanfengff@gmail.com
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+---
+ mm/shmem.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/shmem.c b/mm/shmem.c
+index b992e52a64591..c54fe4dde0791 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2051,7 +2051,8 @@ static void shmem_show_mpol(struct seq_file *seq, struct mempolicy *mpol)
+ 
+ 	mpol_to_str(buffer, sizeof(buffer), mpol);
+ 
+-	seq_printf(seq, ",mpol=%s", buffer);
++	seq_puts(seq, ",mpol=");
++	seq_escape(seq, buffer, " \t\n\\");
+ }
+ 
+ static struct mempolicy *shmem_get_sbmpol(struct shmem_sb_info *sbinfo)
+-- 
+2.47.3
+

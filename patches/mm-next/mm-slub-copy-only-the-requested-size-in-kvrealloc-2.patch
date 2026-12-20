@@ -1,0 +1,54 @@
+From: Sang-Heon Jeon <ekffu200098@gmail.com>
+Date: Fri, 11 Dec 2026 17:03:17 +0000
+Subject: [PATCH] mm/slub: copy only the requested size in kvrealloc()
+
+If SLAB_STORE_USER is enabled, the requested size is tracked and
+kzalloc() zeroes only the requested size.
+
+But if kvrealloc() falls back to kvmalloc(), it copies the bytes beyond
+the requested size up to ksize(p), which might be non-zero even if
+__GFP_ZERO is set.
+
+So copy only the requested size instead, like krealloc() already does.
+
+Cc: stable@vger.kernel.org
+Fixes: 590b9d576cae ("mm: kvmalloc: align kvrealloc() with krealloc()")
+Reviewed-by: Harry Yoo (Meta) <harry@kernel.org>
+Signed-off-by: Sang-Heon Jeon <ekffu200098@gmail.com>
+Link: https://patch.msgid.link/20261211-krealloc-fix-v2-1-5529228a262c@kernel.org
+[ harry: use page_size() instead of ksize() for large kmalloc. ]
+Acked-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+Signed-off-by: Harry Yoo (Meta) <harry@kernel.org>
+---
+ mm/slub.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/mm/slub.c b/mm/slub.c
+index d4a5985e8356d..e27a3f00a2951 100644
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -7249,10 +7249,19 @@ void *kvrealloc_node_align_noprof(const void *p, DECL_TOKEN_PARAMS(size, token),
+ 		if (!n)
+ 			return NULL;
+ 
+-		if (p) {
++		if (!ZERO_OR_NULL_PTR(p)) {
++			struct page *page = virt_to_page(p);
++			struct slab *slab = virt_to_slab(p);
++			size_t old_size;
++
++			if (!slab)
++				old_size = page_size(page);
++			else
++				old_size = get_orig_size(slab->slab_cache, (void *)p);
++
+ 			/* We already know that `p` is not a vmalloc address. */
+ 			kasan_disable_current();
+-			memcpy(n, kasan_reset_tag(p), min(size, ksize(p)));
++			memcpy(n, kasan_reset_tag(p), min(size, old_size));
+ 			kasan_enable_current();
+ 
+ 			kfree(p);
+-- 
+2.47.3
+
