@@ -10,8 +10,8 @@ set -e
 bindir=$(dirname "$0")
 damon_hack_dir=$(realpath "${bindir}/../")
 linux_dir=$(realpath "${bindir}/../../linux")
-mm_tree_summary=$(realpath \
-	"${bindir}/../../lazybox/linux_hack/mm_tree_summary.py")
+mm_next_summary=$(realpath \
+	"${bindir}/../../lazybox/linux_hack/mm_next_summary.py")
 
 mm_next_patches_dir=${damon_hack_dir}/patches/mm-next
 summary_dir=${mm_next_patches_dir}/summary
@@ -38,26 +38,26 @@ fi
 mkdir -p "$summary_dir"
 
 # save mm-next patches for backup.  This might not needed later...
-"$mm_tree_summary" --linux_dir "$linux_dir" \
+"$mm_next_summary" --linux_dir "$linux_dir" \
 	--export_info "${summary_dir}/commits_info.json" \
 	--save_patches "$mm_next_patches_dir" > /dev/null
 
 # save brief summary of review status.
-"$mm_tree_summary" --linux_dir "$linux_dir" \
+"$mm_next_summary" --linux_dir "$linux_dir" \
 	--import_info "${summary_dir}/commits_info.json" \
 	--filter allow subsystem DAMON \
 	--filter allow subsystem "MEMORY MANAGEMENT - DAMON" \
 	> "${summary_dir}/summary"
 
 # save the summary with full patches list.
-"$mm_tree_summary" --linux_dir "$linux_dir" \
+"$mm_next_summary" --linux_dir "$linux_dir" \
 	--import_info "${summary_dir}/commits_info.json" \
 	--filter allow subsystem DAMON \
 	--filter allow subsystem "MEMORY MANAGEMENT - DAMON" \
 	--full_commits_list > "${summary_dir}/commits_list"
 
 # save the summary for patches not authored by SJ but not reviewed by SJ.
-"$mm_tree_summary" --linux_dir "$linux_dir" \
+"$mm_next_summary" --linux_dir "$linux_dir" \
 	--import_info "${summary_dir}/commits_info.json" \
 	--filter reject author "SeongJae Park <sj@kernel.org>" \
 	--filter reject author "SJ Park <sj@kernel.org>" \
@@ -70,7 +70,7 @@ mkdir -p "$summary_dir"
 if [ "$old_info_exist" = "true" ]
 then
 	# save diff of the patches.
-	"$mm_tree_summary" --linux_dir "$linux_dir" \
+	"$mm_next_summary" --linux_dir "$linux_dir" \
 		--import_info "${summary_dir}/commits_info.json" \
 		--filter allow subsystem DAMON \
 		--filter allow subsystem "MEMORY MANAGEMENT - DAMON" \
