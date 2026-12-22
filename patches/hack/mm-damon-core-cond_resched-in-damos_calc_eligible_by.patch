@@ -1,0 +1,63 @@
+From: SJ Park <sj@kernel.org>
+Date: Tue, 22 Dec 2026 06:47:00 -0800
+Subject: [PATCH] mm/damon/core: cond_resched() in damos_calc_eligible_bytes()
+ every 100ms
+
+damos_calc_eligible_bytes() iterates folios in each region without
+cond_resched().  It could theoretically cause a soft lockup if there is
+a very huge region.
+
+Other folio walks for DAMOS actions are also done without
+cond_resched().  But in the real use case, users would set the DAMOS
+quota.  Regions are sliced to have only up to the quota size, before an
+action is applied.  Hence, those are believed to be safe.
+
+But damos_calc_eligible_bytes() is called before quota-based region
+slicing.  Hence it is theoretically risky.  Call cond_resched() every
+100ms.
+
+No such soft lockup is found from real usage.  This change is made by
+only the theory.
+
+Closes: https://sashiko.dev/#/bug/linux-7cafb8b4-ab41-4c58-8741-0c4ddb270f42
+Signed-off-by: SJ Park <sj@kernel.org>
+---
+ mm/damon/core.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+index f0506aa22b28f..26e1f279a2e5b 100644
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -3611,6 +3611,7 @@ static phys_addr_t damos_calc_eligible_bytes(struct damon_ctx *c,
+ 	damon_for_each_target(t, c) {
+ 		damon_for_each_region(r, t) {
+ 			phys_addr_t addr, end_addr;
++			unsigned long last_jiffies = jiffies;
+ 
+ 			if (!damos_access_pattern_eligible(r, s, c))
+ 				continue;
+@@ -3624,6 +3625,12 @@ static phys_addr_t damos_calc_eligible_bytes(struct damon_ctx *c,
+ 				phys_addr_t overlap_start, overlap_end;
+ 				phys_addr_t counted;
+ 
++				if (time_after(jiffies, last_jiffies +
++							HZ / 10)) {
++					cond_resched();
++					last_jiffies = jiffies;
++				}
++
+ 				folio = damon_get_folio(PHYS_PFN(addr));
+ 				if (!folio) {
+ 					addr = PAGE_ALIGN_DOWN(addr +
+@@ -3656,7 +3663,6 @@ static phys_addr_t damos_calc_eligible_bytes(struct damon_ctx *c,
+ 				addr = folio_end;
+ 				folio_put(folio);
+ 			}
+-			cond_resched();
+ 		}
+ 	}
+ 
+-- 
+2.47.3
+
