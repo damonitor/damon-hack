@@ -27,8 +27,11 @@ echo >> "$log_file"
 nr_logs=$(git rev-list --count HEAD.."$tree")
 echo "Squash-add below ${nr_logs} commits from ${tree}." >> "$log_file"
 echo >> "$log_file"
-git log HEAD.."$tree" --pretty="%H%n%s%n%an <%ae>%n%ad%n" >> \
-	"$log_file"
+echo "'''" >> "$log_file"
+cmd="git log HEAD..\"$tree\" --pretty=\"%H%n%s%n%an <%ae>%n%ad%n\""
+echo "$cmd" >> "$log_file"
+eval "$cmd" >> "$log_file"
+echo "'''" >> "$log_file"
 
 git commit -s -F "$log_file"
 rm "$log_file"
