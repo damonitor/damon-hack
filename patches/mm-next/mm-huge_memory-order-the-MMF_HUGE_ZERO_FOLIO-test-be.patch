@@ -5,39 +5,26 @@ Subject: [PATCH] mm/huge_memory: order the MMF_HUGE_ZERO_FOLIO test before the
 
 With CONFIG_PERSISTENT_HUGE_ZERO_FOLIO=n, mm_get_huge_zero_folio() tests
 MMF_HUGE_ZERO_FOLIO with a plain test_bit() and then loads
-huge_zero_folio, ordered only by a control dependency.
+huge_zero_folio, ordered only by a control dependency. A reader can see
+the flag set by another thread of the same mm and still load NULL; the
+fault then falls back to a normal page. Add mm_flags_test_acquire() and
+use it for this test; it pairs with the full barrier of
+mm_flags_test_and_set().
 
-A reader can see the flag set by another thread of the same mm and still
-load a stale huge_zero_folio value.
+Compile-tested only.
 
-If that value is NULL, the fault falls back to a normal page. But the
-stale value can also be an old huge zero folio that the shrinker has
-already freed:
-
-    faulting thread                 other CPUs
-    ===============                 ==========
-    loads huge_zero_folio early
-                                    shrinker frees that folio
-                                    sibling thread installs a new one
-                                    and sets MMF_HUGE_ZERO_FOLIO
-    sees MMF_HUGE_ZERO_FOLIO
-    maps the freed folio
-
-The faulting process then maps a freed page, through which it can
-read whatever data the page gets reused for.
-
-Add mm_flags_test_acquire() and use it for this test; it pairs with the
-full barrier of mm_flags_test_and_set().
+The problem was found, and this patch prepared, with the help of a
+formal analysis tool we are developing that uses AI assistance; I have
+reviewed the analysis and the patch.
 
 Fixes: 6fcb52a56ff6 ("thp: reduce usage of huge zero page's atomic counter")
-Cc: stable@vger.kernel.org
+Cc: Lorenzo Stoakes <ljs@kernel.org>
 Signed-off-by: Zhenwen Liang <zhenwenliang@google.com>
 Reviewed-by: Zi Yan <ziy@nvidia.com>
 Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
 Link: https://patch.msgid.link/20261130125301.211855-1-zhenwenliang@google.com
 Reviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
 Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>
-[ david: adjust description ]
 Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
 ---
  include/linux/mm.h | 5 +++++
@@ -61,7 +48,7 @@ index 040cff64381bf..e26de2ec7b0d9 100644
  {
  	return test_and_set_bit(flag, ACCESS_PRIVATE(&mm->flags, __mm_flags));
 diff --git a/mm/huge_memory.c b/mm/huge_memory.c
-index d065b26a94dfa..139471a861ed8 100644
+index 2b9eb38f4bb95..1b84e75df99bb 100644
 --- a/mm/huge_memory.c
 +++ b/mm/huge_memory.c
 @@ -395,7 +395,11 @@ static void __init huge_zero_shrinker_exit(void)
