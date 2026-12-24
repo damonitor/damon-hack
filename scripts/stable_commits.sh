@@ -15,7 +15,7 @@ fi
 
 for tree in 5.15 6.1 6.6 6.8
 do
-	src="v$tree..linus/master"
+	src="v$tree..torvalds/master"
 	dst="v$tree..stable/linux-$tree.y"
 	echo "src: $src, dst: $dst"
 	echo

@@ -6,7 +6,7 @@ bindir=$(dirname "$0")
 
 echo "push linux branches"
 
-git fetch linus
+git fetch torvalds
 
 remote="sj"
 echo
@@ -15,7 +15,7 @@ echo
 git push "$remote" damon-hack-baseline --force
 git push "$remote" damon-hack --force
 git push "$remote" damon/next --force
-git push "$remote" linus/master:master
+git push "$remote" torvalds/master:master
 git push "$remote" damon-for-next --force
 git push "$remote" damon-for-next-fixes --force
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
@@ -28,7 +28,7 @@ echo
 git push "$remote" damon-hack-baseline --force
 git push "$remote" damon-hack --force
 git push "$remote" damon/next --force
-git push "$remote" linus/master:master
+git push "$remote" torvalds/master:master
 git push "$remote" damon-for-next --force
 git push "$remote" damon-for-next-fixes --force
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
@@ -41,7 +41,7 @@ echo
 git push "$remote" damon-hack-baseline:hack-baseline --force
 git push "$remote" damon-hack:hack --force
 git push "$remote" damon/next:next --force
-git push "$remote" linus/master:master
+git push "$remote" torvalds/master:master
 git push "$remote" damon-for-next:refs/heads/for-next --force
 git push "$remote" damon-for-next-fixes:refs/heds/for-next-fixes --force
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
@@ -54,7 +54,7 @@ echo
 
 git push "$remote" damon-hack-baseline:hack-baseline --force
 git push "$remote" damon-hack:hack --force
-git push "$remote" linus/master:refs/heads/master
+git push "$remote" torvalds/master:refs/heads/master
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
 git push "$remote" mm/for-next-fixes:refs/heads/mm-for-next-fixes --force
 

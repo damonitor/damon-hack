@@ -7,7 +7,7 @@
 
 git remote add damon.gh	git@github.com:damonitor/linux.git
 git remote add sj.gh git@github.com:sjp38/linux.git
-git remote add linus   git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+git remote add torvalds git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
 git remote add sj git@gitolite.kernel.org:pub/scm/linux/kernel/git/sj/linux
 git remote add stable  git://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
 git remote add damon git@gitolite.kernel.org:pub/scm/linux/kernel/git/mm/damon
