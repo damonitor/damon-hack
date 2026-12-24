@@ -84,6 +84,10 @@ def main():
                        'torvalds/master']:
             git_push(args.linux_dir, remote, branch, args.dry, rc_version)
 
+    print()
+    print('push damon-hack')
+    print()
+
     git_cmd = ['git', '-C', bindir]
     result = subprocess.run(git_cmd + ['remote'], capture_output=True,
                             text=True)
