@@ -39,8 +39,8 @@ def git_push(linux_dir, remote, branch, dryrun, rc_version):
     if branch in [
             'damon-for-next-fixes-baseline',
             'damon-for-next-fixes',
-            'damon-for-next-baseline'
-            'damon-for-next'
+            'damon-for-next-baseline',
+            'damon-for-next',
             ]:
         force_push = rc_version is not None and rc_version < 6
 
