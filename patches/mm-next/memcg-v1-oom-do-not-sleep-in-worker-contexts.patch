@@ -1,0 +1,60 @@
+From: Michal Hocko <mhocko@suse.com>
+Date: Tue, 24 Nov 2026 22:30:30 +0100
+Subject: [PATCH] memcg-v1, oom: do not sleep in worker contexts
+
+SVA device faults at the limit of a v1 memcg with the OOM killer
+disabled can leak a css reference, or cause a use-after-free of the
+memcg.
+
+handle_mm_fault() enables the memcg OOM handling for FAULT_FLAG_USER, so
+a failed charge can leave a css reference in current->memcg_in_oom. On
+VM_FAULT_OOM the caller has to drop it in pagefault_out_of_memory(). But
+iommu_sva_handle_mm() sets the flag for faults that it handles in a
+kworker, and never makes that call. The pointer stays on the kworker,
+and fork copies it to usermode helpers without a reference:
+
+    kworker                            usermode helper
+    =======                            ===============
+    iommu_sva_handle_mm()
+      memcg1_oom_prepare()
+        css_get()
+        current->memcg_in_oom = memcg
+    call_usermodehelper_exec_work()
+      dup_task_struct()
+                                       handle_mm_fault()
+                                         css_put()
+    iommu_sva_handle_mm()
+      handle_mm_fault()
+        css_put()
+
+Fix this by explicitly avoid oom_disabled path for workers. This would
+simply fail the charge and bail out without triggering the oom killer
+same as if this happened outside of #PF handler.
+
+Fixes: fc36479db74e ("iommu: Add a page fault handler")
+Cc: stable
+Reported-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Joshua Hahn <joshua.hahnjy@gmail.com>
+Tested-by: Joshua Hahn <joshua.hahnjy@gmail.com>
+Signed-off-by: Michal Hocko <mhocko@suse.com>
+---
+ mm/memcontrol-v1.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/memcontrol-v1.c b/mm/memcontrol-v1.c
+index b7f2868885071..f2391eea4e0d1 100644
+--- a/mm/memcontrol-v1.c
++++ b/mm/memcontrol-v1.c
+@@ -1100,7 +1100,8 @@ bool memcg1_oom_prepare(struct mem_cgroup *memcg, bool *locked)
+ 	 * victim and then we have to bail out from the charge path.
+ 	 */
+ 	if (READ_ONCE(memcg->oom_kill_disable)) {
+-		if (current->in_user_fault) {
++		if (current->in_user_fault &&
++				!(current->flags & (PF_WQ_WORKER|PF_IO_WORKER))) {
+ 			css_get(&memcg->css);
+ 			current->memcg_in_oom = memcg;
+ 		}
+-- 
+2.47.3
+

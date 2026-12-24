@@ -1,0 +1,53 @@
+From: Michal Hocko <mhocko@suse.com>
+Date: Mon, 23 Nov 2026 12:15:41 +0100
+Subject: [PATCH] mm, oom: thaw tasks sharing the mm with the oom victim
+
+If an OOM victim shares its mm with another process, a global OOM can
+panic the kernel if no other process is killable. Otherwise it can
+needlessly kill further processes. Both need a victim with much memory
+that the OOM reaper cannot free, such as page tables. They can happen if
+the other process is frozen by the cgroup v1 freezer.
+
+Thaw tasks that are killed because they are sharing mm with the oom
+victim to address that. freezing_slow_path needs to check mm_is_oom_victim
+in order to get killed tasks out of the freezer because SIGKILL is not
+sufficient on its own and we do not make those tasks official oom
+victims automatically so that they do not run for memory reserves unless
+they absolutely have to.
+
+Reported-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Michal Hocko <mhocko@suse.com>
+---
+ kernel/freezer.c | 3 +++
+ mm/oom_kill.c    | 1 +
+ 2 files changed, 4 insertions(+)
+
+diff --git a/kernel/freezer.c b/kernel/freezer.c
+index a76bf957fb32d..61a4c16077439 100644
+--- a/kernel/freezer.c
++++ b/kernel/freezer.c
+@@ -44,6 +44,9 @@ bool freezing_slow_path(struct task_struct *p)
+ 	if (tsk_is_oom_victim(p))
+ 		return false;
+ 
++	if (p->mm && mm_is_oom_victim(p->mm))
++		return false;
++
+ 	if (pm_nosig_freezing || cgroup1_freezing(p))
+ 		return true;
+ 
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 9f18b70a1d339..290ffd043183f 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -990,6 +990,7 @@ static void __oom_kill_process(struct task_struct *victim, const char *message)
+ 		if (unlikely(p->flags & PF_KTHREAD))
+ 			continue;
+ 		do_send_sig_info(SIGKILL, SEND_SIG_PRIV, p, PIDTYPE_TGID);
++		thaw_process(p);
+ 	}
+ 	rcu_read_unlock();
+ 
+-- 
+2.47.3
+
