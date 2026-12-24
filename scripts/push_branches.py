@@ -70,6 +70,9 @@ def main():
     rc_version = get_rc_version(args.linux_dir)
 
     for remote in ['sj', 'sj.gh', 'damon', 'damon.gh']:
+        print()
+        print(remote)
+        print()
         for branch in ['damon-hack-baseline',
                        'damon-hack',
                        'damon-for-next-fixes-baseline',
