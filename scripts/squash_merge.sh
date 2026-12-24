@@ -33,5 +33,17 @@ echo "$cmd" >> "$log_file"
 eval "$cmd" >> "$log_file"
 echo "'''" >> "$log_file"
 
-git commit -s -F "$log_file"
+if ! git commit -s -F "$log_file"
+then
+	echo "Commit of squash-merge failed; maybe empty diff?"
+	echo "What to do?"
+	echo "1. Just fail-exit."
+	echo "2. Wait until you manually investigate in another window."
+	read -p "Enter the item number: " answer
+	if [ "$answer" = "1" ]
+	then
+		exit 1
+	fi
+	read -p "Enter anything when the investigation is done: "
+fi
 rm "$log_file"
