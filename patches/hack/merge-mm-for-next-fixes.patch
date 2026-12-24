@@ -1,15 +1,75 @@
 From: SJ Park <sj@kernel.org>
-Date: Tue, 22 Dec 2026 18:15:40 -0800
+Date: Thu, 24 Dec 2026 10:49:41 -0800
 Subject: [PATCH] merge mm/for-next-fixes
 
-Squash-add below 13 commits from mm/for-next-fixes.
+Squash-add below 25 commits from mm/for-next-fixes.
 
 '''
 git log HEAD.."mm/for-next-fixes" --pretty="%H%n%s%n%an <%ae>%n%ad%n"
-c4a2c0a082d516b1ef715dbceabd6dfcee4aa33d
+fae6ed06132af15e63fb8bc586119f92d60e497a
 Merge https://git.kernel.org/pub/scm/linux/kernel/git/akpm/mm.git mm-hotfixes-unstable into for-next-fixes
 David Hildenbrand (Arm) <david@kernel.org>
-Tue Dec 22 18:50:10 2026 +0100
+Thu Dec 24 15:18:57 2026 +0100
+
+18f28d73743d89f78d911657a10ed0b7ac07e48f
+Merge https://git.kernel.org/pub/scm/linux/kernel/git/mm/memcg.git oom/for-next-fixes into for-next-fixes
+David Hildenbrand (Arm) <david@kernel.org>
+Thu Dec 24 15:18:57 2026 +0100
+
+4781294bf6186ba4e89c233882fa438ce08e0b65
+Merge https://git.kernel.org/pub/scm/linux/kernel/git/mm/vma.git for-next-fixes into for-next-fixes
+David Hildenbrand (Arm) <david@kernel.org>
+Thu Dec 24 15:18:56 2026 +0100
+
+8a218e0f4f0788de48fea081201cc12af7d08dea
+memcg: wake v1 OOM lock contenders on unlock
+Chris Mason <mason@kernel.org>
+Tue Nov 24 16:58:59 2026 +0100
+
+d192650e8723b7786cc68bbef95826e774e0adeb
+mm, oom: move MMF_OOM_SKIP after page table releasing in exit_mmap
+Michal Hocko <mhocko@suse.com>
+Wed Nov 25 16:21:56 2026 +0100
+
+573df664fb32cf3b09e8f4c052674a51945fb64e
+memcg, oom: wait for rcu_call callbacks before retrying reclaim
+Michal Hocko <mhocko@suse.com>
+Wed Nov 25 16:03:25 2026 +0100
+
+03c7a5d1e12791912158fe1f47782dbed6803081
+mm, oom: check oom victims prior to numa placement
+Michal Hocko <mhocko@suse.com>
+Mon Nov 23 13:53:00 2026 +0100
+
+69b056f2a70cc9e2f53534a45d6b6ff04ba52e63
+mm, oom: thaw tasks sharing the mm with the oom victim
+Michal Hocko <mhocko@suse.com>
+Mon Nov 23 12:15:41 2026 +0100
+
+02b94436d2898802cfc7b80c192f57a094a8fbc4
+mm/oom_kill: ratelimit memcg OOM reports with no victim
+Chris Mason <mason@kernel.org>
+Wed Nov 18 12:26:41 2026 +0100
+
+453073fc25f7c77f2e8d44c09be917c365e60ffe
+mm, oom: do not panic on constrained OOMs
+Michal Hocko <mhocko@suse.com>
+Wed Nov 18 19:38:20 2026 +0100
+
+0036ce3a957ec421f4fbe1e9c479da00867a428f
+mm/oom_kill: keep the allocating mm eligible
+Chris Mason <mason@kernel.org>
+Wed Nov 18 12:26:30 2026 +0100
+
+6d52fe63a35dcbe3fff7642256668d6bdbcffc86
+memcg-v1, oom: do not sleep in worker contexts
+Michal Hocko <mhocko@suse.com>
+Tue Nov 24 22:30:30 2026 +0100
+
+bcf1c6b99043eec844a5fa5643ab12520cf944a2
+mm/oom_kill: don't trace the raw value of a kuid_t
+Josef Bacik <josef@bacik.io>
+Wed Dec 16 15:17:53 2026 -0500
 
 273b0eaade4d9d8e93378f7397f45073de6f30c8
 mailmap: add entries for PJ Waskiewicz
@@ -75,10 +135,15 @@ Mon Nov 30 07:07:28 2026 -0800
 
 Signed-off-by: SJ Park <sj@kernel.org>
 ---
- .mailmap     | 8 ++++++++
- MAINTAINERS  | 3 +++
- mm/vmalloc.c | 7 ++++++-
- 3 files changed, 17 insertions(+), 1 deletion(-)
+ .mailmap           |  8 +++++++
+ MAINTAINERS        |  3 +++
+ kernel/freezer.c   |  3 +++
+ mm/memcontrol-v1.c | 12 ++++++++---
+ mm/memcontrol.c    |  5 ++++-
+ mm/mmap.c          | 18 ++++++++--------
+ mm/oom_kill.c      | 54 +++++++++++++++++++++++++++++++++++-----------
+ mm/vmalloc.c       |  7 +++++-
+ 8 files changed, 83 insertions(+), 27 deletions(-)
 
 diff --git a/.mailmap b/.mailmap
 index c2b68ec44a325..701a008876aed 100644
@@ -136,6 +201,250 @@ index af75985fe27fa..b72007b6f5ce6 100644
  L:	linux-mm@kvack.org
  S:	Maintained
  T:	git git://git.kernel.org/pub/scm/linux/kernel/git/mm/page_alloc.git page_alloc/for-next
+diff --git a/kernel/freezer.c b/kernel/freezer.c
+index 1adf093213896..29eadbde1c4a3 100644
+--- a/kernel/freezer.c
++++ b/kernel/freezer.c
+@@ -44,6 +44,9 @@ bool freezing_slow_path(struct task_struct *p)
+ 	if (tsk_is_oom_victim(p))
+ 		return false;
+ 
++	if (p->mm && mm_is_oom_victim(p->mm))
++		return false;
++
+ 	if (pm_nosig_freezing || cgroup1_freezing(p))
+ 		return true;
+ 
+diff --git a/mm/memcontrol-v1.c b/mm/memcontrol-v1.c
+index b7f2868885071..bb850d1f0092a 100644
+--- a/mm/memcontrol-v1.c
++++ b/mm/memcontrol-v1.c
+@@ -81,6 +81,7 @@ static struct lockdep_map memcg_oom_lock_dep_map = {
+ #endif
+ 
+ DEFINE_SPINLOCK(memcg_oom_lock);
++static DECLARE_WAIT_QUEUE_HEAD(memcg_oom_waitq);
+ 
+ static u64 mem_cgroup_move_charge_read(struct cgroup_subsys_state *css,
+ 				struct cftype *cft)
+@@ -958,6 +959,12 @@ static void mem_cgroup_oom_unlock(struct mem_cgroup *memcg)
+ 	for_each_mem_cgroup_tree(iter, memcg)
+ 		iter->oom_lock = false;
+ 	spin_unlock(&memcg_oom_lock);
++
++	/*
++	 * A task that lost the trylock sleeps without a notification of its
++	 * own, so nothing but the unlock is sure to wake it.
++	 */
++	__wake_up(&memcg_oom_waitq, TASK_NORMAL, 0, memcg);
+ }
+ 
+ static void mem_cgroup_mark_under_oom(struct mem_cgroup *memcg)
+@@ -985,8 +992,6 @@ static void mem_cgroup_unmark_under_oom(struct mem_cgroup *memcg)
+ 	spin_unlock(&memcg_oom_lock);
+ }
+ 
+-static DECLARE_WAIT_QUEUE_HEAD(memcg_oom_waitq);
+-
+ struct oom_wait_info {
+ 	struct mem_cgroup *memcg;
+ 	wait_queue_entry_t	wait;
+@@ -1100,7 +1105,8 @@ bool memcg1_oom_prepare(struct mem_cgroup *memcg, bool *locked)
+ 	 * victim and then we have to bail out from the charge path.
+ 	 */
+ 	if (READ_ONCE(memcg->oom_kill_disable)) {
+-		if (current->in_user_fault) {
++		if (current->in_user_fault &&
++				!(current->flags & (PF_WQ_WORKER|PF_IO_WORKER))) {
+ 			css_get(&memcg->css);
+ 			current->memcg_in_oom = memcg;
+ 		}
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index d2f747b0c5614..5bcdf8319ec13 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2926,8 +2926,11 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	if (nr_reclaimed && nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER))
+ 		goto retry;
+ 
+-	if (nr_retries--)
++	if (nr_retries--) {
++		/* Wait for any potential call_rcu memory freers */
++		rcu_barrier();
+ 		goto retry;
++	}
+ 
+ 	if (gfp_mask & __GFP_RETRY_MAYFAIL)
+ 		goto nomem;
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 43e2a1ede9b84..e8de640b9fb18 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1314,19 +1314,11 @@ void exit_mmap(struct mm_struct *mm)
+ 	/* Use ULONG_MAX here to ensure all VMAs in the mm are unmapped */
+ 	unmap_vmas(&tlb, &unmap);
+ 
+-	/*
+-	 * Free the memory before marking MMF_OOM_SKIP so a re-triggered OOM
+-	 * killer will only skip this mm if it's already freed all it can.
+-	 */
++	/* Free batched pages during unmap_vmas ASAP for oom victims */
+ 	if (mm_is_oom_victim(mm))
+ 		tlb_flush_mmu(&tlb);
+ 	mmap_read_unlock(mm);
+ 
+-	/*
+-	 * Set MMF_OOM_SKIP to hide this task from the oom killer/reaper
+-	 * because the memory has been already unmapped.
+-	 */
+-	mm_flags_set(MMF_OOM_SKIP, mm);
+ 	mmap_write_lock(mm);
+ 	unmap.mm_wr_locked = true;
+ 	mt_clear_in_rcu(&mm->mm_mt);
+@@ -1334,6 +1326,14 @@ void exit_mmap(struct mm_struct *mm)
+ 	free_pgtables(&tlb, &unmap);
+ 	tlb_finish_mmu(&tlb);
+ 
++	/*
++	 * Free the memory before marking MMF_OOM_SKIP so a re-triggered OOM
++	 * killer will only skip this mm if it's already freed all it can.
++	 */
++	if (mm_is_oom_victim(mm) && !mm_flags_test(MMF_OOM_SKIP, mm))
++		rcu_barrier();
++	mm_flags_set(MMF_OOM_SKIP, mm);
++
+ 	/*
+ 	 * Walk the list again, actually closing and freeing it, with preemption
+ 	 * enabled, without holding any MM locks besides the unreachable
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index e025efb35e5f8..e4d3229601aa7 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -82,7 +82,8 @@ static inline bool is_memcg_oom(struct oom_control *oc)
+  *
+  * Task eligibility is determined by whether or not a candidate task, @tsk,
+  * shares the same mempolicy nodes as current if it is bound by such a policy
+- * and whether or not it has the same set of allowed cpuset nodes.
++ * and whether or not it has the same set of allowed cpuset nodes. A process
++ * that shares the mm of current is always eligible.
+  *
+  * This function is assuming oom-killer context and 'current' has triggered
+  * the oom-killer.
+@@ -90,11 +91,23 @@ static inline bool is_memcg_oom(struct oom_control *oc)
+ static bool oom_cpuset_eligible(struct task_struct *start,
+ 				struct oom_control *oc)
+ {
++	struct mm_struct *mm = current->mm;
+ 	struct task_struct *tsk;
+ 	bool ret = false;
+ 	const nodemask_t *mask = oc->nodemask;
+ 
+ 	rcu_read_lock();
++	/*
++	 * current allocates on the nodes of this oom, so its mm may have memory
++	 * there. The tests below can miss that: the nodemask can come from the
++	 * mempolicy of a vma while that of the task binds it to other nodes, and
++	 * a process that shares the mm can be in another cpuset.
++	 */
++	if (mm && process_shares_mm(start, mm)) {
++		ret = true;
++		goto unlock;
++	}
++
+ 	for_each_thread(start, tsk) {
+ 		if (mask) {
+ 			/*
+@@ -114,6 +127,7 @@ static bool oom_cpuset_eligible(struct task_struct *start,
+ 		if (ret)
+ 			break;
+ 	}
++unlock:
+ 	rcu_read_unlock();
+ 
+ 	return ret;
+@@ -320,10 +334,6 @@ static int oom_evaluate_task(struct task_struct *task, void *arg)
+ 	if (oom_unkillable_task(task))
+ 		goto next;
+ 
+-	/* p may not have freeable memory in nodemask */
+-	if (!is_memcg_oom(oc) && !oom_cpuset_eligible(task, oc))
+-		goto next;
+-
+ 	/*
+ 	 * This task already has access to memory reserves and is being killed.
+ 	 * Don't allow any other task to have access to the reserves unless
+@@ -336,6 +346,10 @@ static int oom_evaluate_task(struct task_struct *task, void *arg)
+ 		goto abort;
+ 	}
+ 
++	/* p may not have freeable memory in nodemask */
++	if (!is_memcg_oom(oc) && !oom_cpuset_eligible(task, oc))
++		goto next;
++
+ 	/*
+ 	 * If task is allocating a lot of memory and has been marked to be
+ 	 * killed first if it triggers an oom, then select it.
+@@ -423,8 +437,8 @@ static int dump_task(struct task_struct *p, void *arg)
+  * @oc: pointer to struct oom_control
+  *
+  * Dumps the current memory state of all eligible tasks.  Tasks not in the same
+- * memcg, not in the same cpuset, or bound to a disjoint set of mempolicy nodes
+- * are not shown.
++ * memcg are not shown.  Nor are tasks not in the same cpuset or bound to a
++ * disjoint set of mempolicy nodes, unless they share the mm of current.
+  * State information includes task's pid, uid, tgid, vm size, rss,
+  * pgtables_bytes, swapents, oom_score_adj value, and name.
+  */
+@@ -782,7 +796,7 @@ static void mark_oom_victim(struct task_struct *tsk)
+ 	thaw_process(tsk);
+ 	atomic_inc(&oom_victims);
+ 	cred = get_task_cred(tsk);
+-	trace_mark_victim(tsk, cred->uid.val);
++	trace_mark_victim(tsk, from_kuid(&init_user_ns, cred->uid));
+ 	put_cred(cred);
+ }
+ 
+@@ -1012,6 +1026,7 @@ static void __oom_kill_process(struct task_struct *victim, const char *message,
+ 		if (unlikely(p->flags & PF_KTHREAD))
+ 			continue;
+ 		do_send_sig_info(SIGKILL, SEND_SIG_PRIV, p, PIDTYPE_TGID);
++		thaw_process(p);
+ 	}
+ 	rcu_read_unlock();
+ 
+@@ -1192,14 +1207,27 @@ bool out_of_memory(struct oom_control *oc)
+ 	select_bad_process(oc);
+ 	/* Found nothing?!?! */
+ 	if (!oc->chosen) {
+-		dump_header(oc);
+-		pr_warn("Out of memory and no killable processes...\n");
++		static DEFINE_RATELIMIT_STATE(memcg_rs, DEFAULT_RATELIMIT_INTERVAL,
++					      DEFAULT_RATELIMIT_BURST);
++
++		/*
++		 * A memcg oom does not panic, and its caller goes on. A memcg
++		 * memcg with no killable task gets here with each charge that
++		 * calls the oom killer, and with each write to memory.max, so do
++		 * not dump each time.
++		 */
++		if (!is_memcg_oom(oc) || __ratelimit(&memcg_rs)) {
++			dump_header(oc);
++			pr_warn("Out of memory and no killable processes...\n");
++		}
++
+ 		/*
+ 		 * If we got here due to an actual allocation at the
+-		 * system level, we cannot survive this and will enter
+-		 * an endless loop in the allocator. Bail out now.
++		 * system level without any constrains, we cannot survive this
++		 * and will enter an endless loop in the allocator.
++		 * Bail out now.
+ 		 */
+-		if (!is_sysrq_oom(oc) && !is_memcg_oom(oc))
++		if (!is_sysrq_oom(oc) && oc->constraint == CONSTRAINT_NONE)
+ 			panic("System is deadlocked on memory\n");
+ 	}
+ 	if (oc->chosen && oc->chosen != (void *)-1UL)
 diff --git a/mm/vmalloc.c b/mm/vmalloc.c
 index 50269e990d192..03ebac479ce77 100644
 --- a/mm/vmalloc.c
