@@ -1,6 +1,6 @@
 #!/bin/bash
 
-damon_hack_baseline="damon-baseline"
+damon_hack_baseline="damon-hack-baseline"
 
 if [ $# -ne 1 ] && [ $# -ne 2 ]
 then

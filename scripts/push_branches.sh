@@ -12,7 +12,7 @@ remote="sj"
 echo
 echo "$remote"
 echo
-git push "$remote" damon-baseline --force
+git push "$remote" damon-hack-baseline --force
 git push "$remote" damon-hack --force
 git push "$remote" damon/next --force
 git push "$remote" linus/master:master
@@ -25,7 +25,7 @@ remote="sj.gh"
 echo
 echo "$remote"
 echo
-git push "$remote" damon-baseline --force
+git push "$remote" damon-hack-baseline --force
 git push "$remote" damon-hack --force
 git push "$remote" damon/next --force
 git push "$remote" linus/master:master
@@ -38,7 +38,7 @@ remote="damon.gh"
 echo
 echo "$remote"
 echo
-git push "$remote" damon-baseline:baseline --force
+git push "$remote" damon-hack-baseline:hack-baseline --force
 git push "$remote" damon-hack:hack --force
 git push "$remote" damon/next:next --force
 git push "$remote" linus/master:master
@@ -52,7 +52,7 @@ echo
 echo "$remote"
 echo
 
-git push "$remote" damon-baseline:baseline --force
+git push "$remote" damon-hack-baseline:hack-baseline --force
 git push "$remote" damon-hack:hack --force
 git push "$remote" linus/master:refs/heads/master
 git push "$remote" mm/for-next:refs/heads/mm-for-next --force
