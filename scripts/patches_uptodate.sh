@@ -16,9 +16,6 @@ case "$patch_queue" in
 	"hack"|"for-next"|"for-next-fixes")
 		branch="damon-${patch_queue}"
 		;;
-	"mm/for-next"|"mm/for-next-fixes")
-		branch="$patch_queue"
-		;;
 	*)
 		;;
 esac
