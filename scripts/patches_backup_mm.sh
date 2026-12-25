@@ -83,7 +83,12 @@ fi
 git -C "$bindir" add "$mm_next_patches_dir"
 git -C "$bindir" commit -s -m "patches/mm: update
 
-This is generated via $(basename "$0")"
+This is generated via $(basename "$0").
+
+Original assembled trees are below.
+
+- for-next-fixes: $(git -C "$linux_dir" describe --long mm/for-next-fixes)
+- for-next: $(git -C "$linux_dir" describe --long mm/for-next)"
 
 if [ "$old_info_exist" = "true" ]
 then
