@@ -21,6 +21,14 @@ def get_rc_version(linux_dir):
         return int(extra_version[len('-rc'):])
     return None
 
+def pr_cmd(words):
+    to_print = []
+    for w in words:
+        if ' ' in w:
+            w = '"%s"' % w
+        to_print.append(w)
+    print(' '.join(to_print))
+
 def git_push(linux_dir, remote, branch, dryrun, rc_version):
     dst_branch = branch
 
@@ -48,7 +56,7 @@ def git_push(linux_dir, remote, branch, dryrun, rc_version):
     cmd = git_cmd + ['push', remote, '%s:%s' % (branch, dst_branch)]
     if force_push is True:
         cmd += ['--force']
-    print(cmd)
+    pr_cmd(cmd)
     if dryrun is True:
         return
     subprocess.run(cmd)
@@ -93,7 +101,7 @@ def main():
                             text=True)
     for remote in result.stdout.strip().split('\n'):
         cmd = git_cmd + ['push', remote, 'master']
-        print(cmd)
+        pr_cmd(cmd)
         if args.dry is False:
             subprocess.run(cmd)
 
