@@ -13,7 +13,7 @@ linux_dir=$(realpath "${bindir}/../../linux")
 mm_next_summary=$(realpath \
 	"${bindir}/../../lazybox/linux_hack/mm_next_summary.py")
 
-mm_next_patches_dir=${damon_hack_dir}/patches/mm-next
+mm_next_patches_dir=${damon_hack_dir}/patches/mm
 summary_dir=${mm_next_patches_dir}/summary
 
 commit_info_json="${summary_dir}/commits_info.json"
@@ -37,7 +37,7 @@ fi
 
 mkdir -p "$summary_dir"
 
-# save mm-next patches for backup.  This might not needed later...
+# save mm patches for backup.  This might not needed later...
 "$mm_next_summary" --linux_dir "$linux_dir" \
 	--export_info "${summary_dir}/commits_info.json" \
 	--save_patches "$mm_next_patches_dir" > /dev/null
@@ -81,7 +81,7 @@ then
 fi
 
 git -C "$bindir" add "$mm_next_patches_dir"
-git -C "$bindir" commit -s -m "patches/mm-next: update
+git -C "$bindir" commit -s -m "patches/mm: update
 
 This is generated via $(basename "$0")"
 
