@@ -14,7 +14,7 @@ fi
 baseline=$1
 bindir=$(dirname "$0")
 
-if ! "$bindir/patches_uptodate.sh"
+if ! "$bindir/patches_hack_uptodate.sh"
 then
 	echo "Patches queue is not up to date."
 	exit 1

@@ -20,7 +20,7 @@ else
 	damon_hack_commit="HEAD"
 fi
 
-if "$bindir/patches_uptodate.sh" > /dev/null
+if "$bindir/patches_hack_uptodate.sh" > /dev/null
 then
 	echo "Patches queue is already up to date."
 	exit 1
