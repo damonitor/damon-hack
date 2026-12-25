@@ -1,0 +1,59 @@
+From: Chris Mason <mason@kernel.org>
+Date: Wed, 16 Dec 2026 17:52:04 +0000
+Subject: [PATCH] mm/mlock: don't mlock ZONE_DEVICE folios
+
+mlock_pte_range() skips device-private entries and ZONE_DEVICE folios
+for both mlock() and munlock(), but mlock_vma_folio() only checks
+VMA_LOCKED_BIT.
+
+So when a folio in an mlocked VMA is migrated to device memory,
+remove_migration_pte() mlocks the device folio via rmap and nothing ever
+munlocks it, leaving NR_MLOCK too high.
+
+Fix this by skipping ZONE_DEVICE folios in mlock_vma_folio() too.
+
+Do the same in munlock_vma_folio(), which otherwise takes a reference on
+a device folio to queue it on the per-CPU mlock batch, so it is not freed
+until that batch is drained.
+
+Fixes: a5430dda8a3a ("mm/migrate: support un-addressable ZONE_DEVICE page in migration")
+Fixes: 3218f8712d6b ("mm: handling Non-LRU pages returned by vm_normal_pages")
+Signed-off-by: Chris Mason <mason@kernel.org>
+[ ljs: drop documentation change, trim commit message, skip munlock too ]
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Alistair Popple <apopple@nvidia.com>
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Link: https://patch.msgid.link/20261216-some-more-ai-fixes-v2-2-547e9a8dd805@kernel.org
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+---
+ mm/internal.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/mm/internal.h b/mm/internal.h
+index cb8bcac72f4f4..bdb76fbfb3134 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1032,7 +1032,8 @@ void mlock_folio(struct folio *folio);
+ static inline void mlock_vma_folio(struct folio *folio,
+ 				struct vm_area_struct *vma)
+ {
+-	if (vma_test(vma, VMA_LOCKED_BIT))
++	/* As with mlock_pte_range(), ZONE_DEVICE folios are never mlocked. */
++	if (vma_test(vma, VMA_LOCKED_BIT) && !folio_is_zone_device(folio))
+ 		mlock_folio(folio);
+ }
+ 
+@@ -1054,7 +1055,8 @@ static inline void munlock_vma_folio(struct folio *folio,
+ 	 * mlock_vma_pages_range(). An unmap racing with the walk must still
+ 	 * munlock folios the walk has already counted.
+ 	 */
+-	if (unlikely(vma_test_any_mask(vma, VMA_LOCKED_MASK)))
++	if (unlikely(vma_test_any_mask(vma, VMA_LOCKED_MASK)) &&
++	    !folio_is_zone_device(folio))
+ 		munlock_folio(folio);
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,72 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Thu, 17 Dec 2026 18:14:16 +0000
+Subject: [PATCH] fs/proc/task_mmu: stop PAGEMAP_SCAN walk on partial hugetlb
+ page
+
+When using the PAGEMAP_SCAN ioctl specifying PM_SCAN_WP_MATCHING, hugetlb
+pages cause a bit of a headache in do_pagemap_scan().
+
+This ultimately calls (via the pagewalk API) pagemap_scan_hugetlb_entry(),
+and if a written hugetlb page does not fit within the remaining
+max_pages budget (i.e. a partial hugetlb page), it skips the range by
+resetting walk_end to the start of the page.
+
+However, when it does this, it still returns 0, so the walk continues.
+
+Subsequent smaller entries may still fit, meaning that pages beyond
+walk_end are reported and write-protected, and walk_end may then be
+overwritten such that the hugetlb page is skipped altogether.
+
+Fix this by returning -ENOSPC to stop the walk.
+
+Since the range was reset, do_pagemap_scan() would then retry from the
+same hugetlb page indefinitely.
+
+To avoid this, introduce a stop field in struct pagemap_scan_private, set
+it at this point, and terminate the loop there, if set.
+
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Fixes: 52526ca7fdb9 ("fs/proc/task_mmu: implement IOCTL to get and optionally clear info about PTEs")
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Link: https://patch.msgid.link/20261217-sashiko-bug-fixups-v2-3-87011d1a841f@kernel.org
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+---
+ fs/proc/task_mmu.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index cfd677c078b96..fb0e7f7f287ab 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -2332,6 +2332,7 @@ struct pagemap_scan_private {
+ 	struct page_region *vec_buf;
+ 	unsigned long vec_buf_len, vec_buf_index, found_pages;
+ 	struct page_region __user *vec_out;
++	bool stop;
+ };
+ 
+ static unsigned long pagemap_page_category(struct pagemap_scan_private *p,
+@@ -2944,7 +2945,8 @@ static int pagemap_scan_hugetlb_entry(pte_t *ptep, unsigned long hmask,
+ 		/* Partial HugeTLB page WP isn't possible. */
+ 		pagemap_scan_backout_range(p, start, end);
+ 		p->arg.walk_end = start;
+-		ret = 0;
++		p->stop = true;
++		ret = -ENOSPC;
+ 		goto out_unlock;
+ 	}
+ 
+@@ -3264,7 +3266,8 @@ static long do_pagemap_scan(struct file *file, unsigned long uarg)
+ 		if (ret != -ENOSPC)
+ 			break;
+ 
+-		if (p.arg.vec_len == 0 || p.found_pages == p.arg.max_pages)
++		if (p.arg.vec_len == 0 || p.found_pages == p.arg.max_pages ||
++		    p.stop)
+ 			break;
+ 	}
+ 
+-- 
+2.47.3
+

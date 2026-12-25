@@ -1,0 +1,74 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Thu, 17 Dec 2026 18:14:14 +0000
+Subject: [PATCH] mm: support PFN remap mmap actions on nommu
+
+Commit ab04945f91bc ("mm: update mem char driver to use mmap_prepare")
+converted /dev/mem to specify a PFN remap mmap action rather than invoking
+remap_pfn_range() directly.
+
+However, on nommu, mmap_action_prepare() and mmap_action_complete() treat
+PFN remap actions as unsupported, issuing a warning and failing the mapping
+with -EINVAL.
+
+This is despite nommu providing remap_pfn_range(), which simply checks that
+the address matches the PFN and sets the appropriate VMA flags.
+
+As a result, mmap() of /dev/mem on nommu, which previously worked, now
+fails.
+
+Fix this by having the nommu mmap action handlers invoke remap_pfn_range()
+and io_remap_pfn_range() for these actions.
+
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Fixes: ab04945f91bc ("mm: update mem char driver to use mmap_prepare")
+Cc: stable@vger.kernel.org
+Tested-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Link: https://patch.msgid.link/20261217-sashiko-bug-fixups-v2-1-87011d1a841f@kernel.org
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+---
+ mm/util.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/mm/util.c b/mm/util.c
+index 8073af6708fbc..f918d4f47e2e7 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -1600,14 +1600,14 @@ int mmap_action_complete(struct vm_area_struct *vma,
+ 	return mmap_action_finish(vma, action, err, is_compat);
+ }
+ EXPORT_SYMBOL(mmap_action_complete);
+-#else
++#else /* CONFIG_MMU */
+ int mmap_action_prepare(struct vm_area_desc *desc)
+ {
+ 	switch (desc->action.type) {
+ 	case MMAP_NOTHING:
+-		break;
+ 	case MMAP_REMAP_PFN:
+ 	case MMAP_IO_REMAP_PFN:
++		break;
+ 	case MMAP_SIMPLE_IO_REMAP:
+ 	case MMAP_KERNEL_PAGES:
+ 	case MMAP_DISCONTIG_KERNEL_PAGES:
+@@ -1628,8 +1628,17 @@ int mmap_action_complete(struct vm_area_struct *vma,
+ 	switch (action->type) {
+ 	case MMAP_NOTHING:
+ 		break;
++	/* Simply use nommu helpers in these cases. */
+ 	case MMAP_REMAP_PFN:
++		err = remap_pfn_range(vma, action->remap.start,
++				action->remap.start_pfn, action->remap.size,
++				action->remap.pgprot);
++		break;
+ 	case MMAP_IO_REMAP_PFN:
++		err = io_remap_pfn_range(vma, action->remap.start,
++				action->remap.start_pfn, action->remap.size,
++				action->remap.pgprot);
++		break;
+ 	case MMAP_SIMPLE_IO_REMAP:
+ 	case MMAP_KERNEL_PAGES:
+ 	case MMAP_DISCONTIG_KERNEL_PAGES:
+-- 
+2.47.3
+

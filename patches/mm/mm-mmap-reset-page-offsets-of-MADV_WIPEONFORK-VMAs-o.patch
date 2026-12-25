@@ -1,0 +1,131 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Fri, 18 Dec 2026 11:25:24 +0000
+Subject: [PATCH] mm/mmap: reset page offsets of MADV_WIPEONFORK VMAs on fork
+
+On fork, dup_mmap() clears the anon rmap of a MADV_WIPEONFORK VMA in the
+child, leaving it unfaulted, but retains the parent's page offsets.
+
+If the parent VMA was faulted in and then mremap()'d, this violates the
+invariant that an unfaulted anonymous VMA has page offset equal to
+vma->vm_start >> PAGE_SHIFT, triggering the assert in assert_sane_pgoff()
+should the child VMA subsequently be split.
+
+Reset the page offsets when clearing the anon rmap.
+
+Since this operation is repeated in a number of places, introduce
+vma_reset_anon_pgoff() to abstract it.
+
+Note that in each case, if the VMA is file-backed, the page offset must
+remain the same. Only pure anonymous VMAs have their page offset reset. The
+anonymous page offset, however, is updated each time.
+
+MAP_PRIVATE file-backed mappings also retain their page offset, as this
+indexes the file whilst the anonymous page offset indexes into CoW'd pages.
+
+Despite my best efforts there are still 'special' VMAs - that is VDSO,
+VVAR, etc. - these have no file, but are not anonymous, and thus correctly
+retain their page offset.
+
+Add a check asserting that no VMA undergoing reset has an anonymous reverse
+mapping - as resetting a VMA which has folios pointing to it would be
+incorrect.
+
+Since MAP_PRIVATE-/dev/zero is now fully anonymous there is no need for a
+separate vma->vm_file check.
+
+Fixes: 613562c29fa6 ("mm/vma: introduce and use vma_set_pgoff()")
+Reported-by: Manas <manas@hacktron.ai>
+Cc: stable@vger.kernel.org  # 7.3.x needs !vma->vm_file check in vma_reset_anon_pgoff()
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Reviewed-by: Liam R. Howlett (Google) <liam@infradead.org>
+Link: https://patch.msgid.link/20261218-fix-dup-mmap-pgoff-v2-1-1f9e0e4284a8@kernel.org
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+---
+ mm/mmap.c   |  1 +
+ mm/mremap.c |  6 +-----
+ mm/vma.c    |  6 +-----
+ mm/vma.h    | 15 +++++++++++++++
+ 4 files changed, 18 insertions(+), 10 deletions(-)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 43e2a1ede9b84..18bfa2e38efa4 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1779,6 +1779,7 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
+ 			 * don't copy pages for the current vma.
+ 			 */
+ 			tmp->anon_vma = NULL;
++			vma_reset_anon_pgoff(tmp);
+ 		} else if (anon_vma_fork(tmp, mpnt))
+ 			goto fail_nomem_anon_vma_fork;
+ 
+diff --git a/mm/mremap.c b/mm/mremap.c
+index a06cbf63c1bad..f6c659c481869 100644
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -1340,17 +1340,13 @@ static void dontunmap_complete(struct vma_remap_struct *vrm,
+ 	 * page table has been moved.
+ 	 */
+ 	if (start == old_start && end == old_end) {
+-		const pgoff_t pgoff_unfaulted = vma->vm_start >> PAGE_SHIFT;
+-
+ 		unlink_anon_vmas(vma);
+ 		/*
+ 		 * The VMA is now unfaulted and it is an invariant that
+ 		 * unfaulted anonymous VMAs have page offset equal to
+ 		 * vma->vm_start >> PAGE_SHIFT.
+ 		 */
+-		vma_set_anon_pgoff(vma, pgoff_unfaulted);
+-		if (vma_is_anonymous(vma) && !vma->vm_file)
+-			vma_set_pgoff(vma, pgoff_unfaulted);
++		vma_reset_anon_pgoff(vma);
+ 	}
+ }
+ 
+diff --git a/mm/vma.c b/mm/vma.c
+index da7f3b077007c..5754c591aeb1f 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -3666,11 +3666,7 @@ int insert_vm_struct(struct mm_struct *mm, struct vm_area_struct *vma)
+ 	 * using the existing file pgoff checks and manipulations.
+ 	 * Similarly in do_mmap and in do_brk_flags.
+ 	 */
+-	if (vma_is_anonymous(vma)) {
+-		WARN_ON_ONCE(vma_has_anon_rmap(vma));
+-		vma_set_pgoff(vma, vma->vm_start >> PAGE_SHIFT);
+-	}
+-	vma_set_anon_pgoff(vma, vma->vm_start >> PAGE_SHIFT);
++	vma_reset_anon_pgoff(vma);
+ 
+ 	if (vma_link(mm, vma)) {
+ 		if (vma_test(vma, VMA_ACCOUNT_BIT))
+diff --git a/mm/vma.h b/mm/vma.h
+index 0dacecb7ba27e..3140837ceda8f 100644
+--- a/mm/vma.h
++++ b/mm/vma.h
+@@ -347,6 +347,21 @@ static inline void vma_sub_pgoff(struct vm_area_struct *vma, pgoff_t delta)
+ 	vma_set_anon_pgoff(vma, vma_start_anon_pgoff(vma) - delta);
+ }
+ 
++/**
++ * vma_reset_anon_pgoff() - Reset the anonymous page offset of a VMA to its page
++ * offset within the address space.
++ * @vma: The VMA to reset.
++ */
++static inline void vma_reset_anon_pgoff(struct vm_area_struct *vma)
++{
++	const pgoff_t anon_pgoff = vma->vm_start >> PAGE_SHIFT;
++
++	VM_WARN_ON_ONCE(vma_has_anon_rmap(vma));
++	if (vma_is_anonymous(vma))
++		vma_set_pgoff(vma, anon_pgoff);
++	vma_set_anon_pgoff(vma, anon_pgoff);
++}
++
+ #define VMG_STATE(name, mm_, vmi_, start_, end_, vma_flags_, pgoff_, anon_pgoff_) \
+ 	struct vma_merge_struct name = {					  \
+ 		.mm = mm_,							  \
+-- 
+2.47.3
+

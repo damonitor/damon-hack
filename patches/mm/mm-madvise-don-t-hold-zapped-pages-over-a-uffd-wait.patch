@@ -1,0 +1,41 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Date: Wed, 16 Dec 2026 17:52:05 +0000
+Subject: [PATCH] mm/madvise: don't hold zapped pages over a uffd wait
+
+madvise() opens one mmu_gather for the whole call, so pages zapped from
+earlier VMAs can still be batched in it when MADV_DONTNEED or MADV_FREE
+reaches a VMA whose userfaultfd has UFFD_FEATURE_EVENT_REMOVE set.
+
+userfaultfd_remove() then drops the mmap lock and sleeps until the
+monitor reads the event, and until then those pages are not freed.
+
+Flush the gather before calling userfaultfd_remove() on a uffd-armed VMA.
+
+Fixes: 43c4cfde7e37 ("mm/madvise: batch tlb flushes for MADV_DONTNEED[_LOCKED]")
+Reported-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Gregory Price (Meta) <gourry@gourry.net>
+Reviewed-by: David Hildenbrand (Arm) <david@kernel.org>
+Link: https://patch.msgid.link/20261216-some-more-ai-fixes-v2-3-547e9a8dd805@kernel.org
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+---
+ mm/madvise.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/madvise.c b/mm/madvise.c
+index ff6486573e835..7ea95cb18c96d 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -967,6 +967,10 @@ static long madvise_dontneed_free(struct madvise_behavior *madv_behavior)
+ 	if (range->start == range->end)
+ 		return 0;
+ 
++	/* Don't hold on to zapped pages while waiting on the uffd monitor. */
++	if (userfaultfd_armed(madv_behavior->vma))
++		tlb_flush_mmu(madv_behavior->tlb);
++
+ 	if (!userfaultfd_remove(madv_behavior->vma, range->start, range->end)) {
+ 		struct vm_area_struct *vma;
+ 
+-- 
+2.47.3
+

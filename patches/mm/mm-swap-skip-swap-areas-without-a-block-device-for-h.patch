@@ -1,0 +1,80 @@
+From: Jianyue Wu <wujianyue000@gmail.com>
+Date: Sun, 20 Dec 2026 14:41:06 +0800
+Subject: [PATCH] mm/swap: skip swap areas without a block device for
+ hibernation
+
+Attempting to hibernate a system with an active swapfile on a network
+filesystem (such as NFS or SMB) crashes the kernel with a NULL pointer
+dereference.
+
+Network-backed swapfiles have no underlying block device, so
+claim_swapfile() leaves sis->bdev as NULL.  Both find_first_swap() and
+__find_hibernation_swap_type() dereference sis->bdev->bd_dev for every
+SWP_WRITEOK swap area.  With an active NFSv4 swapfile on an unpatched
+kernel, automatic hibernation crashes in find_first_swap() and
+SNAPSHOT_SET_SWAP_AREA crashes in __find_hibernation_swap_type() when the
+NFS swapfile precedes a valid block swap device:
+
+  BUG: kernel NULL pointer dereference, address: 0000000000000034
+  RIP: 0010:find_first_swap+0x64/0x80
+
+  BUG: kernel NULL pointer dereference, address: 0000000000000034
+  RIP: 0010:__find_hibernation_swap_type.part.0+0x2e/0x70
+
+Skip active swap areas with sis->bdev == NULL in both lookup helpers.
+Regular swapfiles on block-backed filesystems remain eligible because
+their sis->bdev is non-NULL.
+
+Verified with an in-kernel loopback NFSv4 swapfile:
+- NFS swapfile only: automatic test_resume returns -ENODEV without oops.
+- NFS swapfile before /dev/vda: SNAPSHOT_SET_SWAP_AREA succeeds on
+  /dev/vda, and automatic test_resume skips the NFS swapfile and completes
+  snapshot write and restore on /dev/vda.
+
+Link: https://patch.msgid.link/20261220064108.9457-1-wujianyue000@gmail.com
+Fixes: 21bd900572f3 ("mm: split swap_type_of")
+Signed-off-by: Jianyue Wu <wujianyue000@gmail.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Kairui Song <kasong@tencent.com>
+Reviewed-by: Barry Song <baohua@kernel.org>
+Cc: Christopher Li <chrisl@kernel.org>
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: Nhat Pham <nphamcs@gmail.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Youngjun Park <youngjun.park@lge.com>
+Cc: Rafael J. Wysocki <rafael@kernel.org>
+Cc: Pavel Machek <pavel@kernel.org>
+Cc: <stable@vger.kernel.org>
+
+ mm/swapfile.c |    4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+---
+ mm/swapfile.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index 04bc6eeffaf0c..b9f0fa57cd888 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -2305,7 +2305,7 @@ static int __find_hibernation_swap_type(dev_t device, sector_t offset)
+ 	for (type = 0; type < nr_swapfiles; type++) {
+ 		struct swap_info_struct *sis = swap_info[type];
+ 
+-		if (!(sis->flags & SWP_WRITEOK))
++		if (!(sis->flags & SWP_WRITEOK) || !sis->bdev)
+ 			continue;
+ 
+ 		if (device == sis->bdev->bd_dev) {
+@@ -2492,7 +2492,7 @@ int find_first_swap(dev_t *device)
+ 	for (type = 0; type < nr_swapfiles; type++) {
+ 		struct swap_info_struct *sis = swap_info[type];
+ 
+-		if (!(sis->flags & SWP_WRITEOK))
++		if (!(sis->flags & SWP_WRITEOK) || !sis->bdev)
+ 			continue;
+ 		*device = sis->bdev->bd_dev;
+ 		spin_unlock(&swap_lock);
+-- 
+2.47.3
+
