@@ -39,7 +39,7 @@ commit_prefix="patches/${patch_queue}: "
 assembled_tree_description=$(
 	git -C "$bindir" log -42 --pretty=%b --grep "^$commit_prefix" | \
 	grep "^Assembled tree:" | head -n 1 | awk '{print $3}')
-assembled_tree=$(git rev-parse "${assembled_tree_description}")
+assembled_tree=$(git rev-parse "${assembled_tree_description}^{commit}")
 
 linux_head="$(git rev-parse "$branch")"
 if [ "$assembled_tree" = "$linux_head" ]
