@@ -68,7 +68,7 @@ def pr_contributors(base, tip, repo, lazybox_dir, is_linux):
     cmd = [authors_py, repo, '--since', base, '--until', tip,
            '--skip_merge_commits']
     if is_linux:
-        cmd += ['--linux_subsystems', 'DAMON']
+        cmd += ['--linux_subsystems', 'DAMON', 'MEMORY MANAGEMENT - DAMON']
     res = subprocess.run(cmd, capture_output=True, text=True)
     print(' '.join(cmd))
     if res.returncode != 0:
