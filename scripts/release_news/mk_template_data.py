@@ -70,11 +70,13 @@ def pr_cmd(cmd):
         to_pr.append(token)
     print(' '.join(to_pr))
 
-def pr_contributors(base, tip, repo, lazybox_dir, is_linux):
+def pr_contributors(base, tip, repo, lazybox_dir, is_linux, for_lines=False):
     authors_py = os.path.join(
             lazybox_dir, 'version_control', 'authors.py')
     cmd = [authors_py, repo, '--since', base, '--until', tip,
            '--skip_merge_commits']
+    if for_lines is True:
+        cmd += ['--sortby', 'lines']
     if is_linux:
         cmd += ['--linux_subsystems', 'DAMON', 'MEMORY MANAGEMENT - DAMON']
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -155,10 +157,17 @@ def main():
     if 'contributors' in args.categories:
         print('Contributors')
         pr_contributors(linux_ver_base, linux_ver_tip, args.linux_dir,
-                        args.lazybox_dir, is_linux=True)
+                        args.lazybox_dir, is_linux=True, for_lines=False)
+        print()
+        pr_contributors(linux_ver_base, linux_ver_tip, args.linux_dir,
+                        args.lazybox_dir, is_linux=True, for_lines=True)
         print()
         pr_contributors(time_base, time_tip, args.damo_dir, args.lazybox_dir,
                         is_linux=False)
+        print()
+        pr_contributors(time_base, time_tip, args.damo_dir, args.lazybox_dir,
+                        is_linux=False, for_lines=True)
+
 
     if 'mail_traffic' in args.categories:
         print('Mailing List Traffic')
