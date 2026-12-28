@@ -62,6 +62,14 @@ def pr_damon_commits(linux_dir, base, tip, damon_src_files):
         exit(1)
     print(len(res.stdout.strip().split('\n')))
 
+def pr_cmd(cmd):
+    to_pr = []
+    for token in cmd:
+        if ' ' in token:
+            token = '"%s"' % token
+        to_pr.append(token)
+    print(' '.join(to_pr))
+
 def pr_contributors(base, tip, repo, lazybox_dir, is_linux):
     authors_py = os.path.join(
             lazybox_dir, 'version_control', 'authors.py')
@@ -70,7 +78,7 @@ def pr_contributors(base, tip, repo, lazybox_dir, is_linux):
     if is_linux:
         cmd += ['--linux_subsystems', 'DAMON', 'MEMORY MANAGEMENT - DAMON']
     res = subprocess.run(cmd, capture_output=True, text=True)
-    print(' '.join(cmd))
+    pr_cmd(cmd)
     if res.returncode != 0:
         print('\ncmd failed\n')
         print(res.stderr)
