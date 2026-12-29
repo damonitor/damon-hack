@@ -1,0 +1,42 @@
+From: Roman Gushchin <roman@kernel.org>
+Date: Sun, 27 Dec 2026 10:59:17 -0800
+Subject: [PATCH] mm/oom_kill: avoid truncating oom_score_adj to zero in small
+ memcgs
+
+Commit 61eafb00d55d ("mm, oom: fix and cleanup oom score calculations")
+changed oom_badness() to divide totalpages by OOM_SCORE_ADJ_MAX (1000)
+before multiplying by adj to avoid signed long overflow:
+
+  adj *= totalpages / OOM_SCORE_ADJ_MAX;
+
+When totalpages < 1000 (for example, in small memcgs with swap disabled),
+this division truncates to 0 and silently drops oom_score_adj completely.
+Even just above 1000 pages, dividing first loses a large fraction of the
+adjustment.
+
+Use mult_frac((long)totalpages, adj, OOM_SCORE_ADJ_MAX) instead, which
+keeps full precision for small memcgs without risking signed overflow.
+
+Fixes: 61eafb00d55d ("mm, oom: fix and cleanup oom score calculations")
+Signed-off-by: Roman Gushchin <roman@kernel.org>
+Signed-off-by: Michal Hocko <mhocko@suse.com>
+---
+ mm/oom_kill.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 3fb70495f0826..5a7a700ff71bf 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -230,7 +230,7 @@ long oom_badness(struct task_struct *p, unsigned long totalpages)
+ 	task_unlock(p);
+ 
+ 	/* Normalize to oom_score_adj units */
+-	adj *= totalpages / OOM_SCORE_ADJ_MAX;
++	adj = mult_frac((long)totalpages, adj, OOM_SCORE_ADJ_MAX);
+ 	points += adj;
+ 
+ 	return points;
+-- 
+2.47.3
+
