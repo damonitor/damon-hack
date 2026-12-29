@@ -73,8 +73,11 @@ def pr_cmd(cmd):
 def pr_contributors(base, tip, repo, lazybox_dir, is_linux, for_lines=False):
     authors_py = os.path.join(
             lazybox_dir, 'version_control', 'authors.py')
-    cmd = [authors_py, repo, '--since', base, '--until', tip,
-           '--skip_merge_commits']
+    cmd = [authors_py, repo, '--skip_merge_commits']
+    if is_linux:
+        cmd += ['--commits_range', '%s..%s' % (base, tip)]
+    else:
+        cmd += ['--since', base, '--until', tip]
     if for_lines is True:
         cmd += ['--sortby', 'lines']
     if is_linux:
