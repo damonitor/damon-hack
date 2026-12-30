@@ -70,7 +70,8 @@ def pr_cmd(cmd):
         to_pr.append(token)
     print(' '.join(to_pr))
 
-def pr_contributors(base, tip, repo, lazybox_dir, is_linux, for_lines=False):
+def pr_contributors(base, tip, repo, lazybox_dir, is_linux, for_lines=False,
+                    tag=None):
     authors_py = os.path.join(
             lazybox_dir, 'version_control', 'authors.py')
     cmd = [authors_py, repo, '--skip_merge_commits']
@@ -82,6 +83,8 @@ def pr_contributors(base, tip, repo, lazybox_dir, is_linux, for_lines=False):
         cmd += ['--sortby', 'lines']
     if is_linux:
         cmd += ['--linux_subsystems', 'DAMON', 'MEMORY MANAGEMENT - DAMON']
+    if tag is not None:
+        cmd += ['--tag', tag]
     res = subprocess.run(cmd, capture_output=True, text=True)
     pr_cmd(cmd)
     if res.returncode != 0:
@@ -159,11 +162,34 @@ def main():
 
     if 'contributors' in args.categories:
         print('Contributors')
-        pr_contributors(linux_ver_base, linux_ver_tip, args.linux_dir,
-                        args.lazybox_dir, is_linux=True, for_lines=False)
+        pr_contributors(
+                linux_ver_base, linux_ver_tip, args.linux_dir,
+                args.lazybox_dir, is_linux=True, for_lines=False, tag=None)
         print()
-        pr_contributors(linux_ver_base, linux_ver_tip, args.linux_dir,
-                        args.lazybox_dir, is_linux=True, for_lines=True)
+        pr_contributors(
+                linux_ver_base, linux_ver_tip, args.linux_dir,
+                args.lazybox_dir, is_linux=True, for_lines=True, tag=None)
+        print()
+        pr_contributors(
+                linux_ver_base, linux_ver_tip, args.linux_dir,
+                args.lazybox_dir, is_linux=True, for_lines=False,
+                tag='Reviewed-by:')
+        print()
+        pr_contributors(
+                linux_ver_base, linux_ver_tip, args.linux_dir,
+                args.lazybox_dir, is_linux=True, for_lines=False,
+                tag='Acked-by:')
+        print()
+        pr_contributors(
+                linux_ver_base, linux_ver_tip, args.linux_dir,
+                args.lazybox_dir, is_linux=True, for_lines=False,
+                tag='Tested-by:')
+        print()
+        pr_contributors(
+                linux_ver_base, linux_ver_tip, args.linux_dir,
+                args.lazybox_dir, is_linux=True, for_lines=False,
+                tag='Reported-by:')
+
         print()
         pr_contributors(time_base, time_tip, args.damo_dir, args.lazybox_dir,
                         is_linux=False)
