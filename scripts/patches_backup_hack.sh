@@ -32,7 +32,7 @@ commits="${damon_hack_baseline}..${damon_hack_commit}"
 
 commit_msg="$commit_msg
 
-Assembled tree: $(git describe $damon_hack_commit)"
+Assembled tree: $(git describe --long $damon_hack_commit)"
 
 echo "git-rm old patches"
 git -C "$bindir" rm -r "$dest_dir" > /dev/null

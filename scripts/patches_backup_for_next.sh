@@ -17,7 +17,7 @@ commits="${base}..${tip}"
 
 commit_msg="${dest_dir_rel}: update
 
-Assembled tree: $(git describe "${tip}")
+Assembled tree: $(git describe --long "${tip}")
 
 Update the patches queue using patches_backup_for_next.sh."
 
