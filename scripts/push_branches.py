@@ -29,7 +29,7 @@ def pr_cmd(words):
         to_print.append(w)
     print(' '.join(to_print))
 
-def git_push(linux_dir, remote, branch, dryrun, rc_version):
+def git_push(linux_dir, remote, branch, dryrun, rc_version, do_force):
     dst_branch = branch
 
     if remote in ['damon', 'damon.gh']:
@@ -49,7 +49,7 @@ def git_push(linux_dir, remote, branch, dryrun, rc_version):
             'damon-for-next-fixes',
             'damon-for-next-baseline',
             'damon-for-next',
-            ]:
+            ] and do_force is False:
         force_push = rc_version is not None and rc_version < 6
 
     git_cmd = ['git', '-C', linux_dir]
@@ -67,6 +67,8 @@ def main():
                         help='dry run')
     parser.add_argument('--linux_dir', metavar='<dir>', default='./',
                         help='linux local linux_dirdir')
+    parser.add_argument('--force', action='store_true',
+                        help='force-push')
     args = parser.parse_args()
 
     bindir = os.path.dirname(os.path.realpath(__file__))
@@ -90,7 +92,8 @@ def main():
                        'mm/for-next-fixes',
                        'mm/for-next',
                        'torvalds/master']:
-            git_push(args.linux_dir, remote, branch, args.dry, rc_version)
+            git_push(args.linux_dir, remote, branch, args.dry, rc_version,
+                     args.force)
 
     print()
     print('push damon-hack')
