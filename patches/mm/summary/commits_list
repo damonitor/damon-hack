@@ -21,15 +21,15 @@
       - 31e148c7c769 "mm/damon/paddr: prevent address wrap in stat walks" (3/4)
         - Authored by no role player, reviewed by a maintainer
         - Link: https://patch.msgid.link/20261207151050.88453-5-sj@kernel.org
-    - b807d61a0a3d "mm/damon/sysfs: skip registration if DAMON core init fails"
+    - 3bcff3c24afe "mm/damon/sysfs: skip registration if DAMON core init fails"
       - Authored by no role player, reviewed by nobody
     - series "mm/damon/paddr: prevent address wrap in action walks", v4. (4 commits)
-      - a3f2db8d51cf "mm/damon/paddr: prevent address wrap in pageout walks" (0/4)
+      - 1b7fed7a6809 "mm/damon/paddr: prevent address wrap in pageout walks" (0/4)
         - Authored by no role player, reviewed by nobody
-      - 63785bbd751a "mm/damon/paddr: prevent address wrap in LRU action walks" (1/4)
+      - f3ea94b4c315 "mm/damon/paddr: prevent address wrap in LRU action walks" (1/4)
         - Authored by no role player, reviewed by nobody
-      - 08590c0b6606 "mm/damon/paddr: prevent address wrap in migration walks" (2/4)
+      - b60c9bb18d3b "mm/damon/paddr: prevent address wrap in migration walks" (2/4)
         - Authored by no role player, reviewed by nobody
-      - 630143ae27a6 "mm/damon/paddr: prevent address wrap in stat walks" (3/4)
+      - d98975f67b46 "mm/damon/paddr: prevent address wrap in stat walks" (3/4)
         - Authored by no role player, reviewed by nobody
 - for-next: 0 total, 0 (0) series, 0 non-series commits
